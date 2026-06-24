@@ -1,0 +1,19 @@
+[package]
+name = "hsa-sys"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Raw FFI bindings to the ROCm HSA runtime (core + AMD extensions + loader + api trace table)"
+build = "build.rs"
+
+[lib]
+name = "hsa_sys"
+
+[build-dependencies]
+bindgen = "0.70"
+
+[features]
+# When enabled, link against libhsa-runtime64 (needed by replay-engine and the
+# intercept shim). Pure consumers of the type/table definitions can leave it off.
+link-runtime = []
+default = []

@@ -1,0 +1,21 @@
+[package]
+name = "hsa-intercept"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "HSA_TOOLS_LIB OnLoad shim that wraps the HSA API table to record GPU work"
+
+[lib]
+name = "detr_hsa_intercept"
+crate-type = ["cdylib"]
+
+[dependencies]
+hsa-sys = { workspace = true, features = ["link-runtime"] }
+capture-core.workspace = true
+capsule-format.workspace = true
+cas-store.workspace = true
+parking_lot.workspace = true
+once_cell.workspace = true
+libc.workspace = true
+log.workspace = true
+env_logger.workspace = true

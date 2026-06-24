@@ -1,0 +1,13 @@
+[package]
+name = "cas-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Content-addressed blob store with page-level dedup and zstd/lz4 compression"
+
+[dependencies]
+blake3.workspace = true
+zstd.workspace = true
+lz4_flex.workspace = true
+thiserror.workspace = true
+serde.workspace = true

@@ -1,0 +1,15 @@
+[package]
+name = "capture-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Capture engine: allocation registry, read/write-set determination, snapshot scheduling, capture policy"
+
+[dependencies]
+capsule-format.workspace = true
+cas-store.workspace = true
+blake3.workspace = true
+parking_lot.workspace = true
+thiserror.workspace = true
+log.workspace = true
+serde.workspace = true

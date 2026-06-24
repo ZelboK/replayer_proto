@@ -1,0 +1,25 @@
+[package]
+name = "detr-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "det_replay command-line tool (record / replay / repro / verify / inspect)"
+
+[[bin]]
+name = "detr"
+path = "src/main.rs"
+
+[dependencies]
+capsule-format.workspace = true
+cas-store.workspace = true
+replay-engine.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+log.workspace = true
+env_logger.workspace = true
+serde_json.workspace = true
+
+[features]
+# Enable real on-GPU replay/verify (requires a ROCm host).
+hsa-exec = ["replay-engine/hsa-exec"]
+default = []

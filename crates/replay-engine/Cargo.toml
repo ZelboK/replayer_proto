@@ -1,0 +1,25 @@
+[package]
+name = "replay-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Replay engine: reconstruct executable/queue, restore read-set, dispatch, verify vs golden"
+
+[dependencies]
+hsa-sys = { workspace = true, features = ["link-runtime"] }
+capsule-format.workspace = true
+cas-store.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+log.workspace = true
+
+[features]
+# Real HSA-backed execution. Without it the engine still loads/verifies capsules
+# using a pluggable executor (useful for tests / hosts without a GPU).
+hsa-exec = []
+default = []
+
+[dev-dependencies]
+capture-core = { path = "../capture-core" }
+capsule-format = { path = "../capsule-format" }
+cas-store = { path = "../cas-store" }
