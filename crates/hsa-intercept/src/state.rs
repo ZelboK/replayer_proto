@@ -16,6 +16,7 @@ use capsule_format::BlobId;
 
 pub struct ShimState {
     pub recorder: Option<Recorder<HsaDeviceMemory>>,
+    pub kernel_filter: Option<String>,
     /// Most-recently loaded code object (fallback association with dispatches).
     pub last_code_object: Option<BlobId>,
     /// code-object reader handle -> stored blob id.
@@ -43,12 +44,14 @@ pub struct CaptureOptions {
     pub invocation_cap: Option<u32>,
     pub read_set_strategy: ReadSetStrategy,
     pub detect_nonfinite: bool,
+    pub kernel_filter: Option<String>,
 }
 
 impl ShimState {
     fn empty() -> Self {
         Self {
             recorder: None,
+            kernel_filter: None,
             last_code_object: None,
             reader_to_blob: HashMap::new(),
             exec_to_blob: HashMap::new(),
@@ -84,6 +87,7 @@ impl ShimState {
                 page_size: policy.page_size,
                 codec: codec_name(options.codec),
                 invocation_cap: policy.invocation_cap,
+                kernel_filter: options.kernel_filter.clone(),
             },
         );
 
@@ -96,6 +100,7 @@ impl ShimState {
             return Err("capture recorder is already initialized".into());
         }
         state.recorder = Some(recorder);
+        state.kernel_filter.clone_from(&options.kernel_filter);
         state.last_code_object = None;
         state.reader_to_blob.clear();
         state.exec_to_blob.clear();

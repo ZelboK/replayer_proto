@@ -6,6 +6,7 @@ rocm_path="${ROCM_PATH:-/opt/rocm}"
 device="${DETR_DEVICE:-0}"
 work_dir="${DETR_SMOKE_DIR:-/tmp/detr-mi450-smoke}"
 capsule_dir="${work_dir}/capsule"
+extracted_dir="${work_dir}/vec_add_repro"
 capture_log="${work_dir}/capture.log"
 inspect_log="${work_dir}/inspect.log"
 include_facade="${work_dir}/include"
@@ -90,8 +91,8 @@ if ! grep -q '"isa": "gfx1250"' "${capsule_dir}/manifest.json"; then
     echo "capsule manifest does not identify gfx1250" >&2
     exit 1
 fi
-if ! grep -Eq '"dispatches_captured": [1-9][0-9]*' "${capsule_dir}/manifest.json"; then
-    echo "capsule contains no captured dispatches" >&2
+if ! grep -q '"dispatches_captured": 1' "${capsule_dir}/manifest.json"; then
+    echo "capture filter did not produce exactly one dispatch" >&2
     exit 1
 fi
 if ! grep -q 'vec_add' "${inspect_log}"; then
@@ -101,3 +102,11 @@ fi
 
 echo "MI450 smoke: replay and verify"
 "${detr}" verify --device "${device}" --symbol vec_add "${capsule_dir}"
+
+echo "MI450 smoke: extract standalone repro"
+"${detr}" extract \
+    --device "${device}" \
+    --symbol vec_add \
+    --out "${extracted_dir}" \
+    "${capsule_dir}"
+DETR_BIN="${detr}" DETR_DEVICE="${device}" "${extracted_dir}/replay.sh"

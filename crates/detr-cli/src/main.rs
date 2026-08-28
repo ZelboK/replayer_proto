@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::process::Command;
+use std::{collections::BTreeSet, fs};
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -27,6 +28,8 @@ enum Cmd {
     Verify(VerifyArgs),
     /// Alias of `verify` (replay + diff).
     Replay(VerifyArgs),
+    /// Extract one kernel into a reduced, independently replayable capsule.
+    Extract(ExtractArgs),
     /// Profile a capsule's replay with rocprofiler (rocprofv3).
     Profile(ProfileArgs),
     /// Run a synthetic storage benchmark (dedup + compression).
@@ -53,6 +56,21 @@ struct VerifyArgs {
 }
 
 #[derive(Parser)]
+struct ExtractArgs {
+    /// Source capsule.
+    capsule: PathBuf,
+    /// Select a kernel whose captured symbol contains this text.
+    #[arg(long)]
+    symbol: String,
+    /// Output directory for the reduced capsule and replay launcher.
+    #[arg(short, long)]
+    out: PathBuf,
+    /// Default physical GPU ordinal embedded in replay.sh.
+    #[arg(long, default_value_t = 0)]
+    device: u32,
+}
+
+#[derive(Parser)]
 struct ProfileArgs {
     capsule: PathBuf,
     /// rocprofiler binary to use.
@@ -69,9 +87,69 @@ fn main() -> Result<()> {
     match cli.cmd {
         Cmd::Inspect(a) => inspect(a),
         Cmd::Verify(a) | Cmd::Replay(a) => verify(a),
+        Cmd::Extract(a) => extract(a),
         Cmd::Profile(a) => profile(a),
         Cmd::Bench(a) => bench::run(a),
     }
+}
+
+fn extract(a: ExtractArgs) -> Result<()> {
+    let reader = capsule_format::CapsuleReader::open(&a.capsule)
+        .with_context(|| format!("opening capsule {}", a.capsule.display()))?;
+    let matching_symbols: BTreeSet<_> = reader
+        .records()
+        .iter()
+        .filter(|record| record.symbol_name.contains(&a.symbol))
+        .map(|record| record.symbol_name.as_str())
+        .collect();
+    if matching_symbols.is_empty() {
+        bail!("no captured kernel symbol contains '{}'", a.symbol);
+    }
+    if matching_symbols.len() > 1 {
+        bail!(
+            "symbol filter '{}' is ambiguous; matching symbols: {}",
+            a.symbol,
+            matching_symbols.into_iter().collect::<Vec<_>>().join(", ")
+        );
+    }
+    let selected_symbol = *matching_symbols.iter().next().unwrap();
+    let records: Vec<_> = reader
+        .records()
+        .iter()
+        .filter(|record| record.symbol_name == selected_symbol)
+        .cloned()
+        .collect();
+    let out = reader
+        .extract_records(&a.out, &records)
+        .with_context(|| format!("extracting capsule to {}", a.out.display()))?;
+
+    let launcher = out.join("replay.sh");
+    let script = format!(
+        "#!/usr/bin/env sh\n\
+         set -eu\n\
+         here=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\n\
+         detr_bin=${{DETR_BIN:-detr}}\n\
+         device=${{DETR_DEVICE:-{}}}\n\
+         exec \"$detr_bin\" replay --device \"$device\" \"$here\"\n",
+        a.device
+    );
+    fs::write(&launcher, script)
+        .with_context(|| format!("writing replay launcher {}", launcher.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755))
+            .with_context(|| format!("making {} executable", launcher.display()))?;
+    }
+
+    println!(
+        "det_replay: extracted {} invocation(s) of '{}' to {}",
+        records.len(),
+        selected_symbol,
+        out.display()
+    );
+    println!("det_replay: run {}", launcher.display());
+    Ok(())
 }
 
 /// Run the (clean) replay under rocprofiler. Because replay re-runs each kernel
@@ -114,6 +192,10 @@ fn inspect(a: InspectArgs) -> Result<()> {
     println!("  codec          : {}", m.config.codec);
     println!("  page size      : {}", m.config.page_size);
     println!("  invocation cap : {:?}", m.config.invocation_cap);
+    println!(
+        "  kernel filter  : {}",
+        m.config.kernel_filter.as_deref().unwrap_or("<all>")
+    );
     println!("  dispatches seen: {}", m.stats.dispatches_seen);
     println!("  captured       : {}", m.stats.dispatches_captured);
     println!(

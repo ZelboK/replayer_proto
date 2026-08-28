@@ -75,6 +75,7 @@ options.device = 0;
 options.invocation_cap = 2; // 0 means unlimited
 options.read_set = DETR_READ_SET_KERNARG_POINTERS;
 options.detect_nonfinite = false;
+options.kernel_filter = "my_kernel"; // optional symbol substring
 
 if (detr_capture_start(&options) != DETR_STATUS_OK) {
     fprintf(stderr, "capture start failed: %s\n", detr_last_error());
@@ -93,7 +94,8 @@ if (detr_capture_finish() != DETR_STATUS_OK) {
 library for HSA's `OnLoad` callback. Calling it after HIP/HSA initialization is
 an error. `detr_capture_finish` writes the capsule and disables recording; the
 application may continue using HIP afterward. Only one capture session can be
-active at a time.
+active at a time. When `kernel_filter` is non-null and non-empty, other kernels
+are forwarded without snapshotting and do not consume the invocation cap.
 
 ### Inspect
 
@@ -121,6 +123,19 @@ kernels:
 ```bash
 detr verify --device 0 --symbol vec_add ./capsule
 ```
+
+### Extract a standalone kernel repro
+
+```bash
+detr extract ./capsule --symbol vec_add --out ./vec_add_repro
+./vec_add_repro/replay.sh
+```
+
+`extract` requires the substring to identify one unique kernel symbol. It
+copies every captured invocation of that symbol and only its reachable code
+object, kernargs, and buffer pages into a reduced capsule. The generated
+executable launcher invokes `detr replay` on that capsule. Set `DETR_BIN` if
+`detr` is not on `PATH`, and `DETR_DEVICE` to override its default GPU ordinal.
 
 ### MI450 smoke test
 

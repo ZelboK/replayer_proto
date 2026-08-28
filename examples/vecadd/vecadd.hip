@@ -34,6 +34,7 @@ int main(int argc, char** argv) {
     capture.invocation_cap = 1;
     capture.read_set = DETR_READ_SET_KERNARG_POINTERS;
     capture.detect_nonfinite = true;
+    capture.kernel_filter = "vec_add";
     int capture_status = detr_capture_start(&capture);
     if (capture_status != DETR_STATUS_OK) {
         std::fprintf(stderr, "capture start failed (%d): %s\n",

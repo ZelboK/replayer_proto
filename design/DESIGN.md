@@ -51,6 +51,13 @@ without shutting HSA down, so the application can continue. A duplicate start,
 a finish without an active session, and a start after HSA initialization are
 reported as distinct API errors.
 
+An optional capture-time symbol substring is applied after executable metadata
+resolves the dispatch's kernel name and before snapshots begin. Non-matching
+dispatches are forwarded unchanged. A captured symbol can later be extracted
+into a reduced capsule containing only its records and reachable CAS objects;
+the generated launcher runs that capsule through the normal isolated replay
+engine.
+
 ## 3. Replay model: per-kernel isolated
 
 We chose **per-kernel isolated replay** over whole-program (rr-style) record/replay.

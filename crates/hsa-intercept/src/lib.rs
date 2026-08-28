@@ -50,6 +50,7 @@ pub struct DetrCaptureOptions {
     pub invocation_cap: u32,
     pub read_set: u32,
     pub detect_nonfinite: bool,
+    pub kernel_filter: *const c_char,
 }
 
 enum Lifecycle {
@@ -124,30 +125,50 @@ unsafe fn validate_options(raw: *const DetrCaptureOptions) -> Result<CaptureOpti
     if raw.is_null() {
         return Err("options must not be null".into());
     }
-    let raw = &*raw;
-    if (raw.struct_size as usize) < std::mem::size_of::<DetrCaptureOptions>() {
+    let struct_size = std::ptr::addr_of!((*raw).struct_size).read_unaligned() as usize;
+    let v1_size = std::mem::offset_of!(DetrCaptureOptions, kernel_filter);
+    if struct_size < v1_size {
         return Err(format!(
             "options struct_size {} is smaller than required size {}",
-            raw.struct_size,
-            std::mem::size_of::<DetrCaptureOptions>()
+            struct_size, v1_size
         ));
     }
-    let output_dir = PathBuf::from(required_c_string(raw.output_dir, "output_dir")?);
-    let codec_name = required_c_string(raw.codec, "codec")?;
+    let output_dir_ptr = std::ptr::addr_of!((*raw).output_dir).read_unaligned();
+    let codec_ptr = std::ptr::addr_of!((*raw).codec).read_unaligned();
+    let output_dir = PathBuf::from(required_c_string(output_dir_ptr, "output_dir")?);
+    let codec_name = required_c_string(codec_ptr, "codec")?;
     let codec = state::parse_codec(&codec_name)
         .ok_or_else(|| format!("unsupported codec '{codec_name}'"))?;
-    let read_set_strategy = match raw.read_set {
+    let read_set = std::ptr::addr_of!((*raw).read_set).read_unaligned();
+    let read_set_strategy = match read_set {
         DETR_READ_SET_KERNARG_POINTERS => ReadSetStrategy::KernargPointerScan,
         DETR_READ_SET_ALL_LIVE => ReadSetStrategy::AllLive,
         value => return Err(format!("unsupported read_set value {value}")),
     };
+    let kernel_filter = if struct_size >= std::mem::size_of::<DetrCaptureOptions>() {
+        let ptr = std::ptr::addr_of!((*raw).kernel_filter).read_unaligned();
+        if ptr.is_null() {
+            None
+        } else {
+            let value = CStr::from_ptr(ptr)
+                .to_str()
+                .map_err(|_| "kernel_filter must be valid UTF-8")?;
+            (!value.is_empty()).then(|| value.to_owned())
+        }
+    } else {
+        None
+    };
     Ok(CaptureOptions {
         output_dir,
         codec,
-        device: raw.device,
-        invocation_cap: (raw.invocation_cap != 0).then_some(raw.invocation_cap),
+        device: std::ptr::addr_of!((*raw).device).read_unaligned(),
+        invocation_cap: {
+            let cap = std::ptr::addr_of!((*raw).invocation_cap).read_unaligned();
+            (cap != 0).then_some(cap)
+        },
         read_set_strategy,
-        detect_nonfinite: raw.detect_nonfinite,
+        detect_nonfinite: std::ptr::addr_of!((*raw).detect_nonfinite).read_unaligned(),
+        kernel_filter,
     })
 }
 
@@ -1162,6 +1183,10 @@ unsafe fn handle_dispatch(
     writer: hsa_amd_queue_intercept_packet_writer,
     pkt: *const c_void,
 ) {
+    if !kernel_matches_filter(g.kernel_filter.as_deref(), info.as_ref()) {
+        forward(writer, pkt, 1);
+        return;
+    }
     match info {
         Some(info) => match g.recorder.as_mut().unwrap().begin(&info) {
             Ok(Some(pending)) => {
@@ -1184,6 +1209,14 @@ unsafe fn handle_dispatch(
             }
         },
         None => forward(writer, pkt, 1),
+    }
+}
+
+fn kernel_matches_filter(filter: Option<&str>, info: Option<&capture_core::DispatchInfo>) -> bool {
+    match (filter, info) {
+        (Some(filter), Some(info)) => info.symbol_name.contains(filter),
+        (Some(_), None) => false,
+        (None, _) => true,
     }
 }
 
@@ -1312,6 +1345,7 @@ mod api_tests {
             invocation_cap: 0,
             read_set,
             detect_nonfinite: true,
+            kernel_filter: std::ptr::null(),
         }
     }
 
@@ -1326,7 +1360,45 @@ mod api_tests {
         assert_eq!(parsed.invocation_cap, None);
         assert_eq!(parsed.read_set_strategy, ReadSetStrategy::AllLive);
         assert!(parsed.detect_nonfinite);
+        assert_eq!(parsed.kernel_filter, None);
         assert!(matches!(parsed.codec, cas_store::Codec::Zstd(7)));
+    }
+
+    #[test]
+    fn accepts_v1_options_without_kernel_filter() {
+        let output = CString::new("/tmp/detr-api-test").unwrap();
+        let codec = CString::new("raw").unwrap();
+        let mut raw = raw_options(&output, &codec, DETR_READ_SET_KERNARG_POINTERS);
+        raw.struct_size = std::mem::offset_of!(DetrCaptureOptions, kernel_filter) as u32;
+        let parsed = unsafe { validate_options(&raw) }.unwrap();
+        assert_eq!(parsed.kernel_filter, None);
+    }
+
+    #[test]
+    fn validates_kernel_filter() {
+        let output = CString::new("/tmp/detr-api-test").unwrap();
+        let codec = CString::new("raw").unwrap();
+        let filter = CString::new("vec_add").unwrap();
+        let mut raw = raw_options(&output, &codec, DETR_READ_SET_KERNARG_POINTERS);
+        raw.kernel_filter = filter.as_ptr();
+        let parsed = unsafe { validate_options(&raw) }.unwrap();
+        assert_eq!(parsed.kernel_filter.as_deref(), Some("vec_add"));
+    }
+
+    #[test]
+    fn kernel_filter_matches_resolved_symbols() {
+        let info = capture_core::DispatchInfo {
+            symbol_name: "_Z7vec_addPKfS0_Pfi.kd".into(),
+            kernel_object: 1,
+            code_object: None,
+            geometry: capsule_format::Geometry::default(),
+            kernarg: Vec::new(),
+            kernarg_va: 0,
+        };
+        assert!(kernel_matches_filter(Some("vec_add"), Some(&info)));
+        assert!(!kernel_matches_filter(Some("matmul"), Some(&info)));
+        assert!(!kernel_matches_filter(Some("vec_add"), None));
+        assert!(kernel_matches_filter(None, Some(&info)));
     }
 
     #[test]

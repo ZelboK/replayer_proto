@@ -137,6 +137,7 @@ fn build_capsule(dir: &std::path::Path) {
             page_size: policy.page_size,
             codec: "zstd:3".into(),
             invocation_cap: policy.invocation_cap,
+            kernel_filter: None,
         },
     );
     let writer = CapsuleWriter::create(dir, manifest, Codec::Zstd(3)).unwrap();

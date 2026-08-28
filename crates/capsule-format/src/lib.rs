@@ -13,6 +13,7 @@
 //! breaking change: [`CaptureMode`] is recorded in the manifest and new record
 //! variants can be added behind it.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -40,6 +41,8 @@ pub enum FormatError {
     Cas(#[from] cas_store::CasError),
     #[error("unsupported format version {found} (this build supports {supported})")]
     Version { found: u32, supported: u32 },
+    #[error("invalid capsule operation: {0}")]
+    Invalid(String),
 }
 
 /// What replay model the capsule was recorded for.
@@ -84,6 +87,9 @@ pub struct CaptureConfig {
     pub codec: String,
     /// Maximum number of captured invocations per unique kernel signature.
     pub invocation_cap: Option<u32>,
+    /// Optional symbol substring applied before dispatches are captured.
+    #[serde(default)]
+    pub kernel_filter: Option<String>,
 }
 
 /// AQL kernel-dispatch geometry, copied verbatim from the dispatch packet.
@@ -272,16 +278,14 @@ pub struct CapsuleReader {
 impl CapsuleReader {
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, FormatError> {
         let dir = dir.as_ref().to_path_buf();
-        let manifest: Manifest =
-            serde_json::from_slice(&fs::read(dir.join(MANIFEST_FILE))?)?;
+        let manifest: Manifest = serde_json::from_slice(&fs::read(dir.join(MANIFEST_FILE))?)?;
         if manifest.format_version != FORMAT_VERSION {
             return Err(FormatError::Version {
                 found: manifest.format_version,
                 supported: FORMAT_VERSION,
             });
         }
-        let records: Vec<KernelRecord> =
-            bincode::deserialize(&fs::read(dir.join(RECORDS_FILE))?)?;
+        let records: Vec<KernelRecord> = bincode::deserialize(&fs::read(dir.join(RECORDS_FILE))?)?;
         // Codec on read is irrelevant (it is stored per object); use Raw default.
         let store = CasStore::open(dir.join(CAS_SUBDIR), Codec::Raw)?;
         Ok(CapsuleReader {
@@ -311,5 +315,79 @@ impl CapsuleReader {
     /// Materialize a buffer snapshot's bytes from the CAS.
     pub fn read_snapshot(&self, snap: &BufferSnapshot) -> Result<Vec<u8>, FormatError> {
         Ok(self.store.read_buffer(&snap.data)?)
+    }
+
+    /// Write a self-contained capsule containing only `records` and the CAS
+    /// objects reachable from them.
+    pub fn extract_records(
+        &self,
+        out_dir: impl AsRef<Path>,
+        records: &[KernelRecord],
+    ) -> Result<PathBuf, FormatError> {
+        if records.is_empty() {
+            return Err(FormatError::Invalid(
+                "at least one dispatch record must be selected".into(),
+            ));
+        }
+        let out_dir = out_dir.as_ref();
+        if out_dir.exists() {
+            return Err(FormatError::Invalid(format!(
+                "output path already exists: {}",
+                out_dir.display()
+            )));
+        }
+
+        let codec = parse_codec_name(&self.manifest.config.codec)?;
+        let manifest = Manifest::new(
+            self.manifest.agent.clone(),
+            self.manifest.runtime.clone(),
+            self.manifest.config.clone(),
+        );
+        let mut writer = CapsuleWriter::create(out_dir, manifest, codec)?;
+        let mut copied = HashSet::new();
+
+        for record in records {
+            let ids = std::iter::once(record.kernarg)
+                .chain(record.code_object)
+                .chain(
+                    record
+                        .read_set
+                        .iter()
+                        .chain(record.write_set.iter())
+                        .flat_map(|snapshot| snapshot.data.pages.iter().copied()),
+                );
+            for id in ids {
+                if copied.insert(id) {
+                    let bytes = self.store.get(&id)?;
+                    let copied_id = writer.store().put(&bytes)?.id;
+                    if copied_id != id {
+                        return Err(FormatError::Invalid(format!(
+                            "content id changed while copying object {id}"
+                        )));
+                    }
+                }
+            }
+            writer.push_record(record.clone());
+        }
+        writer.manifest_mut().stats.dispatches_seen = records.len() as u64;
+        Ok(writer.finish()?)
+    }
+}
+
+fn parse_codec_name(name: &str) -> Result<Codec, FormatError> {
+    match name {
+        "raw" => Ok(Codec::Raw),
+        "lz4" => Ok(Codec::Lz4),
+        z if z == "zstd" || z.starts_with("zstd:") => {
+            let level = z
+                .split(':')
+                .nth(1)
+                .map(str::parse)
+                .transpose()
+                .map_err(|_| FormatError::Invalid(format!("invalid codec '{name}'")))?
+                .unwrap_or(3);
+            Ok(Codec::Zstd(level))
+        }
+        _ => Err(FormatError::Invalid(format!("unsupported codec '{name}'"))),
     }
 }

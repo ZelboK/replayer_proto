@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define DETR_CAPTURE_API_VERSION 1u
+#define DETR_CAPTURE_API_VERSION 2u
 
 typedef enum detr_status {
     DETR_STATUS_OK = 0,
@@ -32,6 +32,8 @@ typedef struct detr_capture_options {
     uint32_t invocation_cap;
     uint32_t read_set;
     bool detect_nonfinite;
+    /* Optional symbol substring. NULL or empty captures every kernel. */
+    const char* kernel_filter;
 } detr_capture_options;
 
 int detr_capture_start(const detr_capture_options* options);
