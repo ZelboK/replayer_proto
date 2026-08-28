@@ -1,4 +1,4 @@
-//! HSA interception shim (`HSA_TOOLS_LIB`).
+//! In-process HSA interception and capture library.
 //!
 //! The ROCm runtime loads any library named in `HSA_TOOLS_LIB` and calls its
 //! exported `OnLoad(HsaApiTable*, ...)`. We save the original function pointers
@@ -8,28 +8,277 @@
 //!   - turn each created queue into an *intercept queue* so we observe every AQL
 //!     kernel-dispatch packet before it executes (`hsa_queue_create`).
 //!
-//! Recording is enabled only when `DETR_OUT` (the capsule output directory) is
-//! set; otherwise `OnLoad` returns immediately and the runtime is untouched
-//! (zero overhead).
-//!
-//! Environment:
-//!   - `DETR_OUT`     capsule output directory (enables recording)
-//!   - `DETR_CODEC`   `zstd[:level]` (default) | `lz4` | `raw`
-//!   - `DETR_CAP`     per-signature invocation cap (default 2; `0` = unlimited)
-//!   - `DETR_READSET` `kernarg` (default) | `all`
+//! Applications link this library and call `detr_capture_start` before their
+//! first HIP/HSA API. Start configures HSA's tools loader to call `OnLoad` from
+//! this already-loaded DSO when HIP initializes the runtime.
 
 mod device;
 mod state;
 
+use std::cell::RefCell;
+use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_void};
+use std::path::PathBuf;
 
+use capsule_format::{AgentInfo, ReadSetStrategy, RuntimeInfo};
 use capture_core::PoolKind;
 use hsa_sys::*;
+use once_cell::sync::Lazy;
+use parking_lot::Mutex;
 
-use state::ShimState;
+use state::{CaptureOptions, KernelMetadata, ShimState};
 
 // AQL packets are 64 bytes each.
 const PACKET_SIZE: usize = std::mem::size_of::<hsa_kernel_dispatch_packet_s>();
+
+pub const DETR_STATUS_OK: i32 = 0;
+pub const DETR_STATUS_INVALID_CONFIGURATION: i32 = 1;
+pub const DETR_STATUS_CAPTURE_ALREADY_ACTIVE: i32 = 2;
+pub const DETR_STATUS_HSA_ALREADY_INITIALIZED: i32 = 3;
+pub const DETR_STATUS_CAPTURE_NOT_ACTIVE: i32 = 4;
+pub const DETR_STATUS_INTERNAL_FAILURE: i32 = 5;
+
+const DETR_READ_SET_KERNARG_POINTERS: u32 = 0;
+const DETR_READ_SET_ALL_LIVE: u32 = 1;
+
+#[repr(C)]
+pub struct DetrCaptureOptions {
+    pub struct_size: u32,
+    pub output_dir: *const c_char,
+    pub codec: *const c_char,
+    pub device: u32,
+    pub invocation_cap: u32,
+    pub read_set: u32,
+    pub detect_nonfinite: bool,
+}
+
+enum Lifecycle {
+    Idle,
+    Armed(CaptureOptions),
+    Active,
+    Finished,
+    Failed,
+}
+
+static LIFECYCLE: Lazy<Mutex<Lifecycle>> = Lazy::new(|| Mutex::new(Lifecycle::Idle));
+
+thread_local! {
+    static LAST_ERROR: RefCell<CString> =
+        RefCell::new(CString::new("").expect("empty CString is valid"));
+}
+
+fn set_error(status: i32, message: impl Into<String>) -> i32 {
+    let message = message.into().replace('\0', "\\0");
+    LAST_ERROR.with(|slot| {
+        *slot.borrow_mut() = CString::new(message).expect("NUL bytes were replaced");
+    });
+    status
+}
+
+fn clear_error() {
+    LAST_ERROR.with(|slot| {
+        *slot.borrow_mut() = CString::new("").expect("empty CString is valid");
+    });
+}
+
+/// Return the error message from the most recent capture API failure on this
+/// thread. The pointer remains valid until the next capture API call on it.
+#[no_mangle]
+pub extern "C" fn detr_last_error() -> *const c_char {
+    LAST_ERROR.with(|slot| slot.borrow().as_ptr())
+}
+
+fn hsa_is_initialized() -> Result<bool, String> {
+    let mut major: u16 = 0;
+    let status = unsafe {
+        hsa_system_get_info(
+            hsa_system_info_t_HSA_SYSTEM_INFO_VERSION_MAJOR,
+            &mut major as *mut _ as *mut c_void,
+        )
+    };
+    if status == hsa_status_t_HSA_STATUS_SUCCESS {
+        Ok(true)
+    } else if status == hsa_status_t_HSA_STATUS_ERROR_NOT_INITIALIZED {
+        Ok(false)
+    } else {
+        Err(format!(
+            "could not determine HSA initialization state (status {status})"
+        ))
+    }
+}
+
+unsafe fn required_c_string(ptr: *const c_char, field: &str) -> Result<String, String> {
+    if ptr.is_null() {
+        return Err(format!("{field} must not be null"));
+    }
+    let value = CStr::from_ptr(ptr)
+        .to_str()
+        .map_err(|_| format!("{field} must be valid UTF-8"))?;
+    if value.is_empty() {
+        return Err(format!("{field} must not be empty"));
+    }
+    Ok(value.to_owned())
+}
+
+unsafe fn validate_options(raw: *const DetrCaptureOptions) -> Result<CaptureOptions, String> {
+    if raw.is_null() {
+        return Err("options must not be null".into());
+    }
+    let raw = &*raw;
+    if (raw.struct_size as usize) < std::mem::size_of::<DetrCaptureOptions>() {
+        return Err(format!(
+            "options struct_size {} is smaller than required size {}",
+            raw.struct_size,
+            std::mem::size_of::<DetrCaptureOptions>()
+        ));
+    }
+    let output_dir = PathBuf::from(required_c_string(raw.output_dir, "output_dir")?);
+    let codec_name = required_c_string(raw.codec, "codec")?;
+    let codec = state::parse_codec(&codec_name)
+        .ok_or_else(|| format!("unsupported codec '{codec_name}'"))?;
+    let read_set_strategy = match raw.read_set {
+        DETR_READ_SET_KERNARG_POINTERS => ReadSetStrategy::KernargPointerScan,
+        DETR_READ_SET_ALL_LIVE => ReadSetStrategy::AllLive,
+        value => return Err(format!("unsupported read_set value {value}")),
+    };
+    Ok(CaptureOptions {
+        output_dir,
+        codec,
+        device: raw.device,
+        invocation_cap: (raw.invocation_cap != 0).then_some(raw.invocation_cap),
+        read_set_strategy,
+        detect_nonfinite: raw.detect_nonfinite,
+    })
+}
+
+fn this_library_path() -> Result<PathBuf, String> {
+    unsafe {
+        let mut info: libc::Dl_info = std::mem::zeroed();
+        if libc::dladdr(detr_capture_start as *const c_void, &mut info) == 0
+            || info.dli_fname.is_null()
+        {
+            return Err("could not locate libdetr_hsa_intercept.so".into());
+        }
+        let path = CStr::from_ptr(info.dli_fname)
+            .to_str()
+            .map_err(|_| "capture library path is not valid UTF-8")?;
+        std::fs::canonicalize(path)
+            .map_err(|e| format!("canonicalize capture library path '{path}': {e}"))
+    }
+}
+
+fn prepend_tool_library(variable: &str, library: &std::path::Path) {
+    let mut value = library.as_os_str().to_os_string();
+    if let Some(existing) = std::env::var_os(variable).filter(|v| !v.is_empty()) {
+        if !existing
+            .to_string_lossy()
+            .split(':')
+            .any(|entry| std::path::Path::new(entry) == library)
+        {
+            value.push(":");
+            value.push(existing);
+        } else {
+            value = existing;
+        }
+    }
+    std::env::set_var(variable, value);
+}
+
+/// Arm capture before the process makes its first HIP/HSA call.
+#[no_mangle]
+pub unsafe extern "C" fn detr_capture_start(options: *const DetrCaptureOptions) -> i32 {
+    let _ = env_logger::try_init();
+    clear_error();
+    let options = match validate_options(options) {
+        Ok(options) => options,
+        Err(e) => return set_error(DETR_STATUS_INVALID_CONFIGURATION, e),
+    };
+
+    let mut lifecycle = LIFECYCLE.lock();
+    if matches!(*lifecycle, Lifecycle::Armed(_) | Lifecycle::Active) {
+        return set_error(
+            DETR_STATUS_CAPTURE_ALREADY_ACTIVE,
+            "a capture session is already active",
+        );
+    }
+    match hsa_is_initialized() {
+        Ok(true) => {
+            return set_error(
+                DETR_STATUS_HSA_ALREADY_INITIALIZED,
+                "HSA was initialized before detr_capture_start",
+            )
+        }
+        Ok(false) => {}
+        Err(e) => return set_error(DETR_STATUS_INTERNAL_FAILURE, e),
+    }
+
+    let library = match this_library_path() {
+        Ok(path) => path,
+        Err(e) => return set_error(DETR_STATUS_INTERNAL_FAILURE, e),
+    };
+    let device = options.device.to_string();
+    prepend_tool_library("HSA_TOOLS_LIB", &library);
+    prepend_tool_library("ROCR_TOOLS_LIB", &library);
+    std::env::set_var("HIP_VISIBLE_DEVICES", &device);
+    std::env::set_var("ROCR_VISIBLE_DEVICES", &device);
+
+    *lifecycle = Lifecycle::Armed(options);
+    log::info!(
+        "det_replay: capture armed in pid {} using {}",
+        std::process::id(),
+        library.display()
+    );
+    DETR_STATUS_OK
+}
+
+fn finish_capture() -> Result<PathBuf, String> {
+    let mut state = ShimState::global().lock();
+    let recorder = state
+        .recorder
+        .take()
+        .ok_or_else(|| "capture recorder was not initialized".to_string())?;
+    recorder
+        .finish()
+        .map_err(|e| format!("finish capsule: {e}"))
+}
+
+/// Flush the active capsule and disable further recording.
+#[no_mangle]
+pub extern "C" fn detr_capture_finish() -> i32 {
+    clear_error();
+    let mut lifecycle = LIFECYCLE.lock();
+    match &*lifecycle {
+        Lifecycle::Idle | Lifecycle::Finished | Lifecycle::Failed => {
+            return set_error(
+                DETR_STATUS_CAPTURE_NOT_ACTIVE,
+                "no capture session is active",
+            )
+        }
+        Lifecycle::Armed(_) => {
+            *lifecycle = Lifecycle::Failed;
+            return set_error(
+                DETR_STATUS_INTERNAL_FAILURE,
+                "capture was started, but HSA never initialized",
+            );
+        }
+        Lifecycle::Active => {}
+    }
+    match finish_capture() {
+        Ok(dir) => {
+            *lifecycle = Lifecycle::Finished;
+            log::info!(
+                "det_replay: capture finished in pid {}; capsule written to {}",
+                std::process::id(),
+                dir.display()
+            );
+            DETR_STATUS_OK
+        }
+        Err(e) => {
+            *lifecycle = Lifecycle::Failed;
+            set_error(DETR_STATUS_INTERNAL_FAILURE, e)
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Saved originals
@@ -38,12 +287,8 @@ const PACKET_SIZE: usize = std::mem::size_of::<hsa_kernel_dispatch_packet_s>();
 /// Original (real) HSA function pointers, captured before we overwrite the table.
 #[derive(Clone, Copy)]
 pub(crate) struct Origs {
-    pub pool_allocate: unsafe extern "C" fn(
-        hsa_amd_memory_pool_t,
-        usize,
-        u32,
-        *mut *mut c_void,
-    ) -> hsa_status_t,
+    pub pool_allocate:
+        unsafe extern "C" fn(hsa_amd_memory_pool_t, usize, u32, *mut *mut c_void) -> hsa_status_t,
     pub pool_free: unsafe extern "C" fn(*mut c_void) -> hsa_status_t,
     /// Real `hsa_queue_create`, retained as a fallback if interception is
     /// disabled for a queue.
@@ -101,6 +346,10 @@ pub(crate) struct Origs {
         hsa_amd_queue_intercept_handler,
         *mut c_void,
     ) -> hsa_status_t,
+    pub amd_queue_create:
+        unsafe extern "C" fn(hsa_agent_t, *mut hsa_amd_queue_create_desc_t, u32) -> hsa_status_t,
+    pub runtime_queue_register:
+        unsafe extern "C" fn(hsa_amd_runtime_queue_notifier, *mut c_void) -> hsa_status_t,
 }
 
 static ORIGS: once_cell::sync::OnceCell<Origs> = once_cell::sync::OnceCell::new();
@@ -131,23 +380,37 @@ pub unsafe extern "C" fn OnLoad(
 ) -> bool {
     let _ = env_logger::try_init();
 
-    // Zero overhead unless recording was explicitly requested.
-    let out_dir = match std::env::var("DETR_OUT") {
-        Ok(d) if !d.is_empty() => d,
-        _ => {
-            log::debug!("det_replay: DETR_OUT unset; pass-through (no interception)");
-            return true;
+    // The public API must arm capture before HSA initializes. Merely loading or
+    // linking the library leaves the runtime untouched.
+    let options = {
+        let lifecycle = LIFECYCLE.lock();
+        match &*lifecycle {
+            Lifecycle::Armed(options) => options.clone(),
+            _ => {
+                log::debug!("det_replay: capture not armed; pass-through");
+                return true;
+            }
         }
     };
 
     if table.is_null() {
+        *LIFECYCLE.lock() = Lifecycle::Failed;
         return true;
     }
     let core = (*table).core_;
     let amd = (*table).amd_ext_;
     if core.is_null() || amd.is_null() {
+        *LIFECYCLE.lock() = Lifecycle::Failed;
         log::error!("det_replay: null core/amd_ext table");
         return true;
+    }
+
+    macro_rules! fail_load {
+        ($($arg:tt)*) => {{
+            *LIFECYCLE.lock() = Lifecycle::Failed;
+            log::error!($($arg)*);
+            return true;
+        }};
     }
 
     // Capture the originals we will chain to.
@@ -156,15 +419,20 @@ pub unsafe extern "C" fn OnLoad(
             match $e {
                 Some(f) => f,
                 None => {
-                    log::error!("det_replay: runtime missing {}; aborting interception", $name);
-                    return true;
+                    fail_load!(
+                        "det_replay: runtime missing {}; aborting interception",
+                        $name
+                    );
                 }
             }
         };
     }
 
     let origs = Origs {
-        pool_allocate: req!((*amd).hsa_amd_memory_pool_allocate_fn, "memory_pool_allocate"),
+        pool_allocate: req!(
+            (*amd).hsa_amd_memory_pool_allocate_fn,
+            "memory_pool_allocate"
+        ),
         pool_free: req!((*amd).hsa_amd_memory_pool_free_fn, "memory_pool_free"),
         queue_create: req!((*core).hsa_queue_create_fn, "queue_create"),
         code_reader_from_memory: req!(
@@ -184,11 +452,19 @@ pub unsafe extern "C" fn OnLoad(
             (*core).hsa_executable_symbol_get_info_fn,
             "executable_symbol_get_info"
         ),
-        intercept_create: req!((*amd).hsa_amd_queue_intercept_create_fn, "queue_intercept_create"),
+        intercept_create: req!(
+            (*amd).hsa_amd_queue_intercept_create_fn,
+            "queue_intercept_create"
+        ),
         intercept_register: req!(
             (*amd).hsa_amd_queue_intercept_register_fn,
             "queue_intercept_register"
         ),
+        runtime_queue_register: req!(
+            (*amd).hsa_amd_runtime_queue_create_register_fn,
+            "runtime_queue_create_register"
+        ),
+        amd_queue_create: req!((*amd).hsa_amd_queue_create_fn, "amd_queue_create"),
     };
 
     // Build the device-memory backend (for D2H snapshots) from the table.
@@ -197,7 +473,10 @@ pub unsafe extern "C" fn OnLoad(
         signal_create: req!((*core).hsa_signal_create_fn, "signal_create"),
         signal_destroy: req!((*core).hsa_signal_destroy_fn, "signal_destroy"),
         signal_load_relaxed: req!((*core).hsa_signal_load_relaxed_fn, "signal_load_relaxed"),
-        signal_wait_scacquire: req!((*core).hsa_signal_wait_scacquire_fn, "signal_wait_scacquire"),
+        signal_wait_scacquire: req!(
+            (*core).hsa_signal_wait_scacquire_fn,
+            "signal_wait_scacquire"
+        ),
         memory_lock: req!((*amd).hsa_amd_memory_lock_fn, "memory_lock"),
         memory_unlock: req!((*amd).hsa_amd_memory_unlock_fn, "memory_unlock"),
     };
@@ -207,47 +486,76 @@ pub unsafe extern "C" fn OnLoad(
     let gpu_agent = match find_gpu_agent(iterate_agents, agent_get_info) {
         Some(a) => a,
         None => {
-            log::error!("det_replay: no GPU agent found; aborting interception");
-            return true;
+            fail_load!("det_replay: no GPU agent found; aborting interception");
         }
     };
+    let cpu_agent = match find_cpu_agent(iterate_agents, agent_get_info) {
+        Some(a) => a,
+        None => {
+            fail_load!("det_replay: no CPU agent found; aborting interception");
+        }
+    };
+    let agent_info = query_agent_info(gpu_agent, agent_get_info);
+    let runtime_info = query_runtime_info();
 
     let _ = ORIGS.set(origs);
     GPU_AGENT.store(gpu_agent.handle, std::sync::atomic::Ordering::Relaxed);
 
+    // HIP creates runtime-owned queues internally rather than necessarily
+    // calling through the public hsa_queue_create slot. The notifier is the
+    // supported way for tools to discover those queues and attach interception.
+    let queue_reg =
+        (origs.runtime_queue_register)(Some(runtime_queue_created), std::ptr::null_mut());
+    if queue_reg != hsa_status_t_HSA_STATUS_SUCCESS {
+        fail_load!("det_replay: runtime queue notifier registration failed: {queue_reg}");
+    }
+
     let dev = device::HsaDeviceMemory {
-        agent: gpu_agent,
+        gpu_agent,
+        cpu_agent,
         ops: copy_ops,
     };
-    match ShimState::initialize(&out_dir, dev, gpu_agent.handle) {
+    match ShimState::initialize(&options, dev, agent_info.clone(), runtime_info.clone()) {
         Ok(()) => {}
         Err(e) => {
-            log::error!("det_replay: failed to initialize capture: {e}");
-            return true;
+            fail_load!("det_replay: failed to initialize capture: {e}");
         }
     }
 
     // Patch the table.
     (*amd).hsa_amd_memory_pool_allocate_fn = Some(w_pool_allocate);
     (*amd).hsa_amd_memory_pool_free_fn = Some(w_pool_free);
+    (*amd).hsa_amd_queue_create_fn = Some(w_amd_queue_create);
     (*core).hsa_queue_create_fn = Some(w_queue_create);
     (*core).hsa_code_object_reader_create_from_memory_fn = Some(w_code_reader);
     (*core).hsa_executable_load_agent_code_object_fn = Some(w_exec_load);
     (*core).hsa_executable_freeze_fn = Some(w_exec_freeze);
 
-    log::info!("det_replay: interception installed; recording to {out_dir}");
+    *LIFECYCLE.lock() = Lifecycle::Active;
+    log::info!(
+        "det_replay: interception installed in pid {}; device={} isa={} hsa={} recording to {}",
+        std::process::id(),
+        agent_info.name,
+        agent_info.isa,
+        runtime_info.hsa_version,
+        options.output_dir.display()
+    );
     true
 }
 
 /// Invoked by the runtime at unload; flush the capsule.
 #[no_mangle]
 pub unsafe extern "C" fn OnUnload() {
-    if let Some(s) = state::STATE.get() {
-        let mut g = s.lock();
-        if let Some(rec) = g.recorder.take() {
-            match rec.finish() {
-                Ok(dir) => log::info!("det_replay: capsule written to {}", dir.display()),
-                Err(e) => log::error!("det_replay: failed to finish capsule: {e}"),
+    let mut lifecycle = LIFECYCLE.lock();
+    if matches!(*lifecycle, Lifecycle::Active) {
+        match finish_capture() {
+            Ok(dir) => {
+                *lifecycle = Lifecycle::Finished;
+                log::info!("det_replay: capsule written to {}", dir.display());
+            }
+            Err(e) => {
+                *lifecycle = Lifecycle::Failed;
+                log::error!("det_replay: failed to finish capsule: {e}");
             }
         }
     }
@@ -258,7 +566,11 @@ unsafe fn find_gpu_agent(
         Option<unsafe extern "C" fn(hsa_agent_t, *mut c_void) -> hsa_status_t>,
         *mut c_void,
     ) -> hsa_status_t,
-    agent_get_info: unsafe extern "C" fn(hsa_agent_t, hsa_agent_info_t, *mut c_void) -> hsa_status_t,
+    agent_get_info: unsafe extern "C" fn(
+        hsa_agent_t,
+        hsa_agent_info_t,
+        *mut c_void,
+    ) -> hsa_status_t,
 ) -> Option<hsa_agent_t> {
     struct Ctx {
         get_info: unsafe extern "C" fn(hsa_agent_t, hsa_agent_info_t, *mut c_void) -> hsa_status_t,
@@ -285,6 +597,111 @@ unsafe fn find_gpu_agent(
     };
     iterate_agents(Some(cb), &mut ctx as *mut _ as *mut c_void);
     ctx.found
+}
+
+unsafe fn find_cpu_agent(
+    iterate_agents: unsafe extern "C" fn(
+        Option<unsafe extern "C" fn(hsa_agent_t, *mut c_void) -> hsa_status_t>,
+        *mut c_void,
+    ) -> hsa_status_t,
+    agent_get_info: unsafe extern "C" fn(
+        hsa_agent_t,
+        hsa_agent_info_t,
+        *mut c_void,
+    ) -> hsa_status_t,
+) -> Option<hsa_agent_t> {
+    struct Ctx {
+        get_info: unsafe extern "C" fn(hsa_agent_t, hsa_agent_info_t, *mut c_void) -> hsa_status_t,
+        found: Option<hsa_agent_t>,
+    }
+    unsafe extern "C" fn cb(agent: hsa_agent_t, data: *mut c_void) -> hsa_status_t {
+        let ctx = &mut *(data as *mut Ctx);
+        let mut dev: hsa_device_type_t = 0;
+        let st = (ctx.get_info)(
+            agent,
+            hsa_agent_info_t_HSA_AGENT_INFO_DEVICE,
+            &mut dev as *mut _ as *mut c_void,
+        );
+        if st == hsa_status_t_HSA_STATUS_SUCCESS && dev == hsa_device_type_t_HSA_DEVICE_TYPE_CPU {
+            ctx.found = Some(agent);
+            return hsa_status_t_HSA_STATUS_INFO_BREAK;
+        }
+        hsa_status_t_HSA_STATUS_SUCCESS
+    }
+    let mut ctx = Ctx {
+        get_info: agent_get_info,
+        found: None,
+    };
+    iterate_agents(Some(cb), &mut ctx as *mut _ as *mut c_void);
+    ctx.found
+}
+
+unsafe fn query_agent_info(
+    agent: hsa_agent_t,
+    get_info: unsafe extern "C" fn(hsa_agent_t, hsa_agent_info_t, *mut c_void) -> hsa_status_t,
+) -> AgentInfo {
+    let mut name_buf = [0u8; 64];
+    let _ = get_info(
+        agent,
+        hsa_agent_info_t_HSA_AGENT_INFO_NAME,
+        name_buf.as_mut_ptr() as *mut c_void,
+    );
+
+    let mut isa = hsa_isa_t { handle: 0 };
+    let mut isa_name = String::new();
+    if get_info(
+        agent,
+        hsa_agent_info_t_HSA_AGENT_INFO_ISA,
+        &mut isa as *mut _ as *mut c_void,
+    ) == hsa_status_t_HSA_STATUS_SUCCESS
+    {
+        let mut len: u32 = 0;
+        if hsa_isa_get_info_alt(
+            isa,
+            hsa_isa_info_t_HSA_ISA_INFO_NAME_LENGTH,
+            &mut len as *mut _ as *mut c_void,
+        ) == hsa_status_t_HSA_STATUS_SUCCESS
+        {
+            let mut buf = vec![0u8; len as usize + 1];
+            if hsa_isa_get_info_alt(
+                isa,
+                hsa_isa_info_t_HSA_ISA_INFO_NAME,
+                buf.as_mut_ptr() as *mut c_void,
+            ) == hsa_status_t_HSA_STATUS_SUCCESS
+            {
+                let full = c_string_bytes(&buf);
+                isa_name = full.rsplit("--").next().unwrap_or(&full).to_string();
+            }
+        }
+    }
+
+    AgentInfo {
+        name: c_string_bytes(&name_buf),
+        isa: isa_name,
+        agent_handle: agent.handle,
+    }
+}
+
+unsafe fn query_runtime_info() -> RuntimeInfo {
+    let mut major: u16 = 0;
+    let mut minor: u16 = 0;
+    let _ = hsa_system_get_info(
+        hsa_system_info_t_HSA_SYSTEM_INFO_VERSION_MAJOR,
+        &mut major as *mut _ as *mut c_void,
+    );
+    let _ = hsa_system_get_info(
+        hsa_system_info_t_HSA_SYSTEM_INFO_VERSION_MINOR,
+        &mut minor as *mut _ as *mut c_void,
+    );
+    RuntimeInfo {
+        hsa_version: format!("{major}.{minor}"),
+        rocm_path: std::env::var("ROCM_PATH").unwrap_or_else(|_| "/opt/rocm".into()),
+    }
+}
+
+fn c_string_bytes(bytes: &[u8]) -> String {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
 }
 
 // ---------------------------------------------------------------------------
@@ -388,8 +805,15 @@ unsafe extern "C" fn w_exec_freeze(
                 .get(&executable.handle)
                 .copied()
                 .or(g.last_code_object);
-            for (ko, name) in kernels {
-                g.kernel_map.insert(ko, (name, blob));
+            for (ko, name, kernarg_size) in kernels {
+                g.kernel_map.insert(
+                    ko,
+                    KernelMetadata {
+                        symbol_name: name,
+                        code_object: blob,
+                        kernarg_size,
+                    },
+                );
             }
         }
     }
@@ -398,9 +822,9 @@ unsafe extern "C" fn w_exec_freeze(
 
 /// Enumerate `(kernel_object, symbol_name)` for every kernel in a frozen
 /// executable on `agent`, using the saved runtime function pointers.
-unsafe fn collect_kernels(exec: hsa_executable_t, agent: hsa_agent_t) -> Vec<(u64, String)> {
+unsafe fn collect_kernels(exec: hsa_executable_t, agent: hsa_agent_t) -> Vec<(u64, String, u32)> {
     struct Ctx {
-        out: Vec<(u64, String)>,
+        out: Vec<(u64, String, u32)>,
     }
     unsafe extern "C" fn cb(
         _exec: hsa_executable_t,
@@ -425,7 +849,13 @@ unsafe fn collect_kernels(exec: hsa_executable_t, agent: hsa_agent_t) -> Vec<(u6
             );
             if ko != 0 {
                 let name = symbol_name(sym).unwrap_or_default();
-                ctx.out.push((ko, name));
+                let mut kernarg_size: u32 = 0;
+                get_info(
+                    sym,
+                    hsa_executable_symbol_info_t_HSA_EXECUTABLE_SYMBOL_INFO_KERNEL_KERNARG_SEGMENT_SIZE,
+                    &mut kernarg_size as *mut _ as *mut c_void,
+                );
+                ctx.out.push((ko, name, kernarg_size));
             }
         }
         hsa_status_t_HSA_STATUS_SUCCESS
@@ -457,7 +887,7 @@ unsafe fn symbol_name(sym: hsa_executable_symbol_t) -> Option<String> {
     {
         return None;
     }
-    String::from_utf8(buf).ok()
+    Some(c_string_bytes(&buf))
 }
 
 unsafe extern "C" fn w_queue_create(
@@ -491,6 +921,134 @@ unsafe extern "C" fn w_queue_create(
     st
 }
 
+/// ELF interposition fallback for HIP runtimes that bypass the writable HSA
+/// tools API table and call the exported queue function directly.
+#[export_name = "hsa_queue_create"]
+pub unsafe extern "C" fn interposed_hsa_queue_create(
+    agent: hsa_agent_t,
+    size: u32,
+    type_: hsa_queue_type32_t,
+    callback: Option<unsafe extern "C" fn(hsa_status_t, *mut hsa_queue_t, *mut c_void)>,
+    data: *mut c_void,
+    private_segment_size: u32,
+    group_segment_size: u32,
+    queue: *mut *mut hsa_queue_t,
+) -> hsa_status_t {
+    if ORIGS.get().is_none() {
+        return hsa_status_t_HSA_STATUS_ERROR_NOT_INITIALIZED;
+    }
+    log::debug!("det_replay: interposed hsa_queue_create");
+    w_queue_create(
+        agent,
+        size,
+        type_,
+        callback,
+        data,
+        private_segment_size,
+        group_segment_size,
+        queue,
+    )
+}
+
+/// ROCm 7.15 HIP creates compute queues through the newer descriptor-based AMD
+/// API. Recreate default-placement compute queues as intercept queues, preserving
+/// queue type, callback, scratch size, priority, and CU mask. Non-compute or
+/// specially placed queues continue through the original implementation.
+unsafe extern "C" fn w_amd_queue_create(
+    agent: hsa_agent_t,
+    descs: *mut hsa_amd_queue_create_desc_t,
+    num_descs: u32,
+) -> hsa_status_t {
+    if descs.is_null() || num_descs == 0 {
+        return (origs().amd_queue_create)(agent, descs, num_descs);
+    }
+
+    let mut first_error = hsa_status_t_HSA_STATUS_SUCCESS;
+    for i in 0..num_descs as usize {
+        let desc = &mut *descs.add(i);
+        // Engine 0 is COMPUTE. Non-zero placement flags require behavior that
+        // the legacy intercept-create API cannot express, so preserve them.
+        if desc.engine_type != 0 || desc.flags != 0 {
+            let st = (origs().amd_queue_create)(agent, desc as *mut _, 1);
+            if first_error == hsa_status_t_HSA_STATUS_SUCCESS
+                && st != hsa_status_t_HSA_STATUS_SUCCESS
+            {
+                first_error = st;
+            }
+            continue;
+        }
+
+        let params = desc.engine.compute;
+        let packet_count = desc.queue_size_bytes / PACKET_SIZE as u32;
+        let mut queue: *mut hsa_queue_t = std::ptr::null_mut();
+        let st = (origs().intercept_create)(
+            agent,
+            packet_count,
+            params.type_,
+            desc.callback,
+            desc.callback_data,
+            params.private_segment_size,
+            u32::MAX,
+            &mut queue,
+        );
+        if st == hsa_status_t_HSA_STATUS_SUCCESS {
+            let reg =
+                (origs().intercept_register)(queue, Some(intercept_handler), std::ptr::null_mut());
+            if reg == hsa_status_t_HSA_STATUS_SUCCESS {
+                if desc.priority != hsa_amd_queue_priority_s_HSA_AMD_QUEUE_PRIORITY_NORMAL {
+                    let _ = hsa_amd_queue_set_priority(queue, desc.priority);
+                }
+                if params.cu_mask_count > 0 && !params.cu_mask.is_null() {
+                    let _ = hsa_amd_queue_cu_set_mask(queue, params.cu_mask_count, params.cu_mask);
+                }
+                desc.queue = queue;
+                log::debug!("det_replay: created descriptor-based intercept queue");
+                continue;
+            }
+            let _ = hsa_queue_destroy(queue);
+            if first_error == hsa_status_t_HSA_STATUS_SUCCESS {
+                first_error = reg;
+            }
+            desc.queue = std::ptr::null_mut();
+        } else {
+            if first_error == hsa_status_t_HSA_STATUS_SUCCESS {
+                first_error = st;
+            }
+            desc.queue = std::ptr::null_mut();
+        }
+    }
+    first_error
+}
+
+/// Descriptor-based equivalent of [`interposed_hsa_queue_create`].
+#[export_name = "hsa_amd_queue_create"]
+pub unsafe extern "C" fn interposed_hsa_amd_queue_create(
+    agent: hsa_agent_t,
+    descs: *mut hsa_amd_queue_create_desc_t,
+    num_descs: u32,
+) -> hsa_status_t {
+    if ORIGS.get().is_none() {
+        return hsa_status_t_HSA_STATUS_ERROR_NOT_INITIALIZED;
+    }
+    log::debug!("det_replay: interposed hsa_amd_queue_create");
+    w_amd_queue_create(agent, descs, num_descs)
+}
+
+unsafe extern "C" fn runtime_queue_created(
+    queue: *const hsa_queue_t,
+    agent: hsa_agent_t,
+    _data: *mut c_void,
+) {
+    if queue.is_null() {
+        return;
+    }
+    log::debug!(
+        "det_replay: runtime queue created at {:?} for agent {:#x}",
+        queue,
+        agent.handle
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Packet interception
 // ---------------------------------------------------------------------------
@@ -499,6 +1057,57 @@ unsafe extern "C" fn w_queue_create(
 unsafe fn forward(writer: hsa_amd_queue_intercept_packet_writer, pkt: *const c_void, count: u64) {
     if let Some(w) = writer {
         w(pkt, count);
+    }
+}
+
+/// Forward a captured dispatch followed by a tool-owned barrier packet. Waiting
+/// on the barrier avoids racing the application's completion signal (which may
+/// already have reached zero by the time the intercept callback regains control)
+/// and also works when the dispatch has no completion signal.
+unsafe fn forward_dispatch_and_wait(
+    writer: hsa_amd_queue_intercept_packet_writer,
+    pkt: *const c_void,
+    dev: &device::HsaDeviceMemory,
+) -> Result<(), String> {
+    let mut signal = hsa_signal_t { handle: 0 };
+    let st = (dev.ops.signal_create)(1, 0, std::ptr::null(), &mut signal);
+    if st != hsa_status_t_HSA_STATUS_SUCCESS {
+        return Err(format!("signal_create(capture barrier) failed: {st}"));
+    }
+
+    let header: u16 = ((hsa_packet_type_t_HSA_PACKET_TYPE_BARRIER_AND as u16)
+        << (hsa_packet_header_t_HSA_PACKET_HEADER_TYPE as u16))
+        | (1u16 << (hsa_packet_header_t_HSA_PACKET_HEADER_BARRIER as u16))
+        | ((hsa_fence_scope_t_HSA_FENCE_SCOPE_SYSTEM as u16)
+            << (hsa_packet_header_t_HSA_PACKET_HEADER_SCACQUIRE_FENCE_SCOPE as u16))
+        | ((hsa_fence_scope_t_HSA_FENCE_SCOPE_SYSTEM as u16)
+            << (hsa_packet_header_t_HSA_PACKET_HEADER_SCRELEASE_FENCE_SCOPE as u16));
+
+    let mut barrier = hsa_barrier_and_packet_s::default();
+    barrier.header = header;
+    barrier.completion_signal = signal;
+
+    forward(writer, pkt, 1);
+    forward(
+        writer,
+        &barrier as *const hsa_barrier_and_packet_s as *const c_void,
+        1,
+    );
+    (dev.ops.signal_wait_scacquire)(
+        signal,
+        hsa_signal_condition_t_HSA_SIGNAL_CONDITION_LT,
+        1,
+        u64::MAX,
+        hsa_wait_state_t_HSA_WAIT_STATE_BLOCKED,
+    );
+    let final_value = (dev.ops.signal_load_relaxed)(signal);
+    let _ = (dev.ops.signal_destroy)(signal);
+    if final_value < 1 {
+        Ok(())
+    } else {
+        Err(format!(
+            "capture completion barrier did not complete (value={final_value})"
+        ))
     }
 }
 
@@ -522,79 +1131,240 @@ unsafe extern "C" fn intercept_handler(
     let base = pkts as *const u8;
     for i in 0..pkt_count {
         let pkt = base.add(i as usize * PACKET_SIZE) as *const c_void;
-        let header = *(pkt as *const u16);
+        let full_header = *(pkt as *const u32);
+        let header = full_header as u16;
         let ptype = ((header as u32) >> (hsa_packet_header_t_HSA_PACKET_HEADER_TYPE as u32)) & 0xFF;
+        let amd_format = *((pkt as *const u8).add(2));
 
-        if ptype != hsa_packet_type_t_HSA_PACKET_TYPE_KERNEL_DISPATCH as u32 {
-            forward(writer, pkt, 1);
+        if ptype == hsa_packet_type_t_HSA_PACKET_TYPE_KERNEL_DISPATCH as u32 {
+            let dp = &*(pkt as *const hsa_kernel_dispatch_packet_s);
+            let mut g = state.lock();
+            let info = build_dispatch_info(&g, dp);
+            handle_dispatch(&mut g, info, writer, pkt);
             continue;
-        }
-
-        let dp = &*(pkt as *const hsa_kernel_dispatch_packet_s);
-        let mut g = state.lock();
-        let info = build_dispatch_info(&g, dp);
-        match info {
-            Some(info) => match g.recorder.as_mut().unwrap().begin(&info) {
-                Ok(Some(pending)) => {
-                    // Run this dispatch, then wait for it before snapshotting outputs.
-                    forward(writer, pkt, 1);
-                    let rec = g.recorder.as_mut().unwrap();
-                    rec.device().wait_completion(dp.completion_signal);
-                    let _ = rec.complete(pending, None);
-                }
-                _ => forward(writer, pkt, 1),
-            },
-            None => forward(writer, pkt, 1),
+        } else if ptype == hsa_packet_type_t_HSA_PACKET_TYPE_VENDOR_SPECIFIC as u32
+            && amd_format == hsa_amd_packet_type_t_HSA_AMD_PACKET_TYPE_EXT_KERNEL_DISPATCH as u8
+        {
+            let dp = &*(pkt as *const hsa_amd_ext_kernel_dispatch_packet_s);
+            let mut g = state.lock();
+            let info = build_extended_dispatch_info(&g, dp);
+            handle_dispatch(&mut g, info, writer, pkt);
+            continue;
+        } else {
+            forward(writer, pkt, 1);
         }
     }
 }
 
-/// Build a `DispatchInfo` from a kernel-dispatch packet. The kernarg size is
-/// inferred from the allocation the kernarg pointer lives in (kernarg blocks are
-/// pool-allocated, which we track).
+unsafe fn handle_dispatch(
+    g: &mut ShimState,
+    info: Option<capture_core::DispatchInfo>,
+    writer: hsa_amd_queue_intercept_packet_writer,
+    pkt: *const c_void,
+) {
+    match info {
+        Some(info) => match g.recorder.as_mut().unwrap().begin(&info) {
+            Ok(Some(pending)) => {
+                let rec = g.recorder.as_mut().unwrap();
+                match forward_dispatch_and_wait(writer, pkt, rec.device()) {
+                    Ok(()) => {
+                        if let Err(e) = rec.complete(pending, None) {
+                            log::error!("det_replay: completing capture failed: {e}");
+                        }
+                    }
+                    Err(e) => {
+                        log::error!("det_replay: {e}; dispatch was forwarded without capture");
+                    }
+                }
+            }
+            Ok(None) => forward(writer, pkt, 1),
+            Err(e) => {
+                log::error!("det_replay: beginning capture failed: {e}");
+                forward(writer, pkt, 1);
+            }
+        },
+        None => forward(writer, pkt, 1),
+    }
+}
+
+/// Build a `DispatchInfo` from a standard kernel-dispatch packet. Kernarg size
+/// comes from executable-symbol metadata, with allocation/fixed-size fallbacks
+/// for runtimes that do not expose that metadata.
 fn build_dispatch_info(
     g: &ShimState,
     dp: &hsa_kernel_dispatch_packet_s,
 ) -> Option<capture_core::DispatchInfo> {
-    let rec = g.recorder.as_ref()?;
-    let kernarg_va = dp.kernarg_address as u64;
+    build_dispatch_info_fields(
+        g,
+        dp.kernel_object,
+        dp.kernarg_address as u64,
+        [dp.grid_size_x, dp.grid_size_y, dp.grid_size_z],
+        [
+            dp.workgroup_size_x,
+            dp.workgroup_size_y,
+            dp.workgroup_size_z,
+        ],
+        dp.group_segment_size,
+        dp.private_segment_size,
+    )
+}
 
-    let kernarg_len = match rec.find_alloc(kernarg_va) {
-        Some(a) => (a.base + a.size).saturating_sub(kernarg_va) as usize,
-        // Fallback: a small fixed window if the kernarg block was not tracked.
-        None => 1024,
-    }
-    .min(64 * 1024);
+fn build_extended_dispatch_info(
+    g: &ShimState,
+    dp: &hsa_amd_ext_kernel_dispatch_packet_s,
+) -> Option<capture_core::DispatchInfo> {
+    let grid_size = [
+        dp.cluster_count_x
+            .saturating_mul(dp.cluster_size_x as u32)
+            .saturating_mul(dp.workgroup_size_x as u32),
+        (dp.cluster_count_y as u32)
+            .saturating_mul(dp.cluster_size_y as u32)
+            .saturating_mul(dp.workgroup_size_y as u32),
+        (dp.cluster_count_z as u32)
+            .saturating_mul(dp.cluster_size_z as u32)
+            .saturating_mul(dp.workgroup_size_z as u32),
+    ];
+    build_dispatch_info_fields(
+        g,
+        dp.kernel_object,
+        dp.kernarg_address as u64,
+        grid_size,
+        [
+            dp.workgroup_size_x,
+            dp.workgroup_size_y,
+            dp.workgroup_size_z,
+        ],
+        dp.group_segment_size,
+        dp.private_segment_size,
+    )
+}
+
+fn build_dispatch_info_fields(
+    g: &ShimState,
+    kernel_object: u64,
+    kernarg_va: u64,
+    grid_size: [u32; 3],
+    workgroup_size: [u16; 3],
+    group_segment_size: u32,
+    private_segment_size: u32,
+) -> Option<capture_core::DispatchInfo> {
+    let rec = g.recorder.as_ref()?;
+
+    let metadata = g.kernel_map.get(&kernel_object);
+    let kernarg_len = metadata
+        .map(|m| m.kernarg_size as usize)
+        .filter(|&n| n > 0)
+        .or_else(|| {
+            rec.find_alloc(kernarg_va)
+                .map(|a| (a.base + a.size).saturating_sub(kernarg_va) as usize)
+        })
+        .unwrap_or(256)
+        .min(64 * 1024);
 
     let mut kernarg = vec![0u8; kernarg_len];
     if kernarg_va != 0 && kernarg_len > 0 {
         unsafe {
-            std::ptr::copy_nonoverlapping(kernarg_va as *const u8, kernarg.as_mut_ptr(), kernarg_len);
+            std::ptr::copy_nonoverlapping(
+                kernarg_va as *const u8,
+                kernarg.as_mut_ptr(),
+                kernarg_len,
+            );
         }
     }
 
     // Prefer the precise per-kernel metadata recorded at executable-freeze time;
     // fall back to a synthetic name + last-loaded code object if unavailable.
-    let (symbol_name, code_object) = match g.kernel_map.get(&dp.kernel_object) {
-        Some((name, blob)) => (name.clone(), *blob),
-        None => (
-            format!("kernel_{:#018x}", dp.kernel_object),
-            g.last_code_object,
-        ),
+    let (symbol_name, code_object) = match metadata {
+        Some(meta) => (meta.symbol_name.clone(), meta.code_object),
+        None => (format!("kernel_{kernel_object:#018x}"), g.last_code_object),
     };
 
     Some(capture_core::DispatchInfo {
         symbol_name,
-        kernel_object: dp.kernel_object,
+        kernel_object,
         code_object,
         geometry: capsule_format::Geometry {
-            grid_size: [dp.grid_size_x, dp.grid_size_y, dp.grid_size_z],
-            workgroup_size: [dp.workgroup_size_x, dp.workgroup_size_y, dp.workgroup_size_z],
-            group_segment_size: dp.group_segment_size,
-            private_segment_size: dp.private_segment_size,
+            grid_size,
+            workgroup_size,
+            group_segment_size,
+            private_segment_size,
             kernarg_size: kernarg_len as u32,
         },
         kernarg,
         kernarg_va,
     })
+}
+
+#[cfg(test)]
+mod api_tests {
+    use super::*;
+
+    fn raw_options<'a>(
+        output: &'a CString,
+        codec: &'a CString,
+        read_set: u32,
+    ) -> DetrCaptureOptions {
+        DetrCaptureOptions {
+            struct_size: std::mem::size_of::<DetrCaptureOptions>() as u32,
+            output_dir: output.as_ptr(),
+            codec: codec.as_ptr(),
+            device: 3,
+            invocation_cap: 0,
+            read_set,
+            detect_nonfinite: true,
+        }
+    }
+
+    #[test]
+    fn validates_and_owns_capture_options() {
+        let output = CString::new("/tmp/detr-api-test").unwrap();
+        let codec = CString::new("zstd:7").unwrap();
+        let raw = raw_options(&output, &codec, DETR_READ_SET_ALL_LIVE);
+        let parsed = unsafe { validate_options(&raw) }.unwrap();
+        assert_eq!(parsed.output_dir, PathBuf::from("/tmp/detr-api-test"));
+        assert_eq!(parsed.device, 3);
+        assert_eq!(parsed.invocation_cap, None);
+        assert_eq!(parsed.read_set_strategy, ReadSetStrategy::AllLive);
+        assert!(parsed.detect_nonfinite);
+        assert!(matches!(parsed.codec, cas_store::Codec::Zstd(7)));
+    }
+
+    #[test]
+    fn rejects_invalid_options() {
+        assert!(unsafe { validate_options(std::ptr::null()) }.is_err());
+
+        let output = CString::new("/tmp/detr-api-test").unwrap();
+        let codec = CString::new("brotli").unwrap();
+        let mut raw = raw_options(&output, &codec, DETR_READ_SET_KERNARG_POINTERS);
+        assert!(unsafe { validate_options(&raw) }.is_err());
+
+        raw.codec = CString::new("raw").unwrap().into_raw();
+        raw.read_set = 99;
+        assert!(unsafe { validate_options(&raw) }.is_err());
+        unsafe {
+            drop(CString::from_raw(raw.codec as *mut c_char));
+        }
+
+        raw.struct_size = 0;
+        assert!(unsafe { validate_options(&raw) }.is_err());
+    }
+
+    #[test]
+    fn lifecycle_errors_are_explicit() {
+        let _guard = TEST_LIFECYCLE_LOCK.lock();
+        *LIFECYCLE.lock() = Lifecycle::Idle;
+        assert_eq!(detr_capture_finish(), DETR_STATUS_CAPTURE_NOT_ACTIVE);
+
+        let output = CString::new("/tmp/detr-api-test").unwrap();
+        let codec = CString::new("raw").unwrap();
+        let raw = raw_options(&output, &codec, DETR_READ_SET_KERNARG_POINTERS);
+        *LIFECYCLE.lock() = Lifecycle::Armed(unsafe { validate_options(&raw) }.unwrap());
+        assert_eq!(
+            unsafe { detr_capture_start(&raw) },
+            DETR_STATUS_CAPTURE_ALREADY_ACTIVE
+        );
+        *LIFECYCLE.lock() = Lifecycle::Idle;
+    }
+
+    static TEST_LIFECYCLE_LOCK: Mutex<()> = Mutex::new(());
 }

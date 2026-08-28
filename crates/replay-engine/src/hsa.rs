@@ -30,6 +30,9 @@ fn ck(st: hsa_status_t, what: &str) -> Result<(), ReplayError> {
 
 pub struct HsaExecutor {
     agent: hsa_agent_t,
+    cpu_agent: hsa_agent_t,
+    agent_name: String,
+    isa: String,
     queue: *mut hsa_queue_t,
     device_pool: hsa_amd_memory_pool_t,
     kernarg_pool: hsa_amd_memory_pool_t,
@@ -42,6 +45,10 @@ impl HsaExecutor {
         unsafe {
             ck(hsa_init(), "hsa_init")?;
             let agent = find_gpu_agent()?;
+            let cpu_agent =
+                find_cpu_agent().ok_or_else(|| ReplayError::Executor("no CPU agent".into()))?;
+            let agent_name = query_agent_name(agent)?;
+            let isa = query_agent_isa(agent)?;
 
             let mut max_size: u32 = 0;
             ck(
@@ -73,14 +80,14 @@ impl HsaExecutor {
             // On AMD, kernarg memory is a *system* (CPU-agent) fine-grained pool
             // flagged KERNARG; the GPU agent does not expose one. Search the CPU
             // agent for it, falling back to the GPU agent for unusual configs.
-            let kernarg_pool = match find_cpu_agent() {
-                Some(cpu) => find_pool(cpu, PoolKind::Kernarg)
-                    .or_else(|_| find_pool(agent, PoolKind::Kernarg))?,
-                None => find_pool(agent, PoolKind::Kernarg)?,
-            };
+            let kernarg_pool = find_pool(cpu_agent, PoolKind::Kernarg)
+                .or_else(|_| find_pool(agent, PoolKind::Kernarg))?;
 
             Ok(HsaExecutor {
                 agent,
+                cpu_agent,
+                agent_name,
+                isa,
                 queue,
                 device_pool,
                 kernarg_pool,
@@ -90,19 +97,29 @@ impl HsaExecutor {
         }
     }
 
-    unsafe fn copy(&self, dst: *mut c_void, src: *const c_void, size: usize) -> Result<(), ReplayError> {
+    pub fn agent_name(&self) -> &str {
+        &self.agent_name
+    }
+
+    pub fn isa(&self) -> &str {
+        &self.isa
+    }
+
+    unsafe fn copy(
+        &self,
+        dst: *mut c_void,
+        dst_agent: hsa_agent_t,
+        src: *const c_void,
+        src_agent: hsa_agent_t,
+        size: usize,
+    ) -> Result<(), ReplayError> {
         let mut signal = hsa_signal_t { handle: 0 };
-        ck(hsa_signal_create(1, 0, ptr::null(), &mut signal), "signal_create")?;
-        let st = hsa_amd_memory_async_copy(
-            dst,
-            self.agent,
-            src,
-            self.agent,
-            size,
-            0,
-            ptr::null(),
-            signal,
-        );
+        ck(
+            hsa_signal_create(1, 0, ptr::null(), &mut signal),
+            "signal_create",
+        )?;
+        let st =
+            hsa_amd_memory_async_copy(dst, dst_agent, src, src_agent, size, 0, ptr::null(), signal);
         if st == hsa_status_t_HSA_STATUS_SUCCESS {
             hsa_signal_wait_scacquire(
                 signal,
@@ -165,7 +182,13 @@ impl ReplayExecutor for HsaExecutor {
                 ),
                 "memory_lock(write)",
             )?;
-            let r = self.copy(va as *mut c_void, locked, staging.len());
+            let r = self.copy(
+                va as *mut c_void,
+                self.agent,
+                locked,
+                self.cpu_agent,
+                staging.len(),
+            );
             hsa_amd_memory_unlock(staging.as_mut_ptr() as *mut c_void);
             r
         }
@@ -189,7 +212,13 @@ impl ReplayExecutor for HsaExecutor {
                 ),
                 "memory_lock(read)",
             )?;
-            let r = self.copy(locked, va as *const c_void, out.len());
+            let r = self.copy(
+                locked,
+                self.cpu_agent,
+                va as *const c_void,
+                self.agent,
+                out.len(),
+            );
             hsa_amd_memory_unlock(out.as_mut_ptr() as *mut c_void);
             r?;
         }
@@ -234,7 +263,10 @@ impl ReplayExecutor for HsaExecutor {
                 ),
                 "executable_load_agent_code_object",
             )?;
-            ck(hsa_executable_freeze(exec, ptr::null()), "executable_freeze")?;
+            ck(
+                hsa_executable_freeze(exec, ptr::null()),
+                "executable_freeze",
+            )?;
             self.executables.push(exec);
             hsa_code_object_reader_destroy(reader);
 
@@ -245,8 +277,9 @@ impl ReplayExecutor for HsaExecutor {
             let module_kernels = all_kernel_objects(exec, self.agent);
             let _ = kernel_object_hint;
             match crate::resolve_kernel_object(by_name, &module_kernels) {
-                crate::KernelResolution::ByName(ko)
-                | crate::KernelResolution::SingleKernel(ko) => Ok(ko),
+                crate::KernelResolution::ByName(ko) | crate::KernelResolution::SingleKernel(ko) => {
+                    Ok(ko)
+                }
                 crate::KernelResolution::Ambiguous => Err(ReplayError::Executor(format!(
                     "ambiguous kernel resolution for symbol '{symbol}': module exposes {} \
                      kernels but none matched by name; capture-side kernel metadata is required \
@@ -281,7 +314,10 @@ impl ReplayExecutor for HsaExecutor {
             }
 
             let mut signal = hsa_signal_t { handle: 0 };
-            ck(hsa_signal_create(1, 0, ptr::null(), &mut signal), "signal_create")?;
+            ck(
+                hsa_signal_create(1, 0, ptr::null(), &mut signal),
+                "signal_create",
+            )?;
 
             let queue = &*self.queue;
             let index = hsa_queue_add_write_index_screlease(self.queue, 1);
@@ -321,8 +357,7 @@ impl ReplayExecutor for HsaExecutor {
             packet.kernel_object = kernel_object;
             packet.kernarg_address = karg_ptr;
             packet.completion_signal = signal;
-            packet.__bindgen_anon_1.full_header =
-                (header as u32) | ((setup as u32) << 16);
+            packet.__bindgen_anon_1.full_header = (header as u32) | ((setup as u32) << 16);
 
             ptr::write(pkt, packet);
 
@@ -405,6 +440,56 @@ unsafe fn find_cpu_agent() -> Option<hsa_agent_t> {
     ctx.found
 }
 
+unsafe fn query_agent_name(agent: hsa_agent_t) -> Result<String, ReplayError> {
+    let mut buf = [0u8; 64];
+    ck(
+        hsa_agent_get_info(
+            agent,
+            hsa_agent_info_t_HSA_AGENT_INFO_NAME,
+            buf.as_mut_ptr() as *mut c_void,
+        ),
+        "agent_get_info(name)",
+    )?;
+    Ok(c_string_bytes(&buf))
+}
+
+unsafe fn query_agent_isa(agent: hsa_agent_t) -> Result<String, ReplayError> {
+    let mut isa = hsa_isa_t { handle: 0 };
+    ck(
+        hsa_agent_get_info(
+            agent,
+            hsa_agent_info_t_HSA_AGENT_INFO_ISA,
+            &mut isa as *mut _ as *mut c_void,
+        ),
+        "agent_get_info(isa)",
+    )?;
+    let mut len: u32 = 0;
+    ck(
+        hsa_isa_get_info_alt(
+            isa,
+            hsa_isa_info_t_HSA_ISA_INFO_NAME_LENGTH,
+            &mut len as *mut _ as *mut c_void,
+        ),
+        "isa_get_info(name_length)",
+    )?;
+    let mut buf = vec![0u8; len as usize + 1];
+    ck(
+        hsa_isa_get_info_alt(
+            isa,
+            hsa_isa_info_t_HSA_ISA_INFO_NAME,
+            buf.as_mut_ptr() as *mut c_void,
+        ),
+        "isa_get_info(name)",
+    )?;
+    let full = c_string_bytes(&buf);
+    Ok(full.rsplit("--").next().unwrap_or(&full).to_string())
+}
+
+fn c_string_bytes(bytes: &[u8]) -> String {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum PoolKind {
     DeviceCoarse,
@@ -449,7 +534,8 @@ unsafe fn find_pool(
             &mut flags as *mut _ as *mut c_void,
         );
         let kernarg = flags
-            & (hsa_amd_memory_pool_global_flag_s_HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_KERNARG_INIT as u32)
+            & (hsa_amd_memory_pool_global_flag_s_HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_KERNARG_INIT
+                as u32)
             != 0;
         let coarse = flags
             & (hsa_amd_memory_pool_global_flag_s_HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_COARSE_GRAINED
@@ -580,10 +666,16 @@ mod tests {
     #[test]
     fn device_memory_roundtrip_is_bitwise_identical() {
         let mut exec = HsaExecutor::new().expect("init executor");
-        let expected: Vec<u8> = (0..4096u32).map(|i| (i * 2654435761) as u8).collect();
-        let va = exec.alloc(0, expected.len() as u64).expect("alloc device buffer");
+        let expected: Vec<u8> = (0..4096u32)
+            .map(|i| i.wrapping_mul(2_654_435_761) as u8)
+            .collect();
+        let va = exec
+            .alloc(0, expected.len() as u64)
+            .expect("alloc device buffer");
         exec.write(va, &expected).expect("write host->device");
-        let got = exec.read(va, expected.len() as u64).expect("read device->host");
+        let got = exec
+            .read(va, expected.len() as u64)
+            .expect("read device->host");
         assert_eq!(got, expected, "device roundtrip must be bitwise-identical");
     }
 }

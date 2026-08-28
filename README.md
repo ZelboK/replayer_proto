@@ -39,7 +39,7 @@ same bytes (e.g. weights re-read every iteration) are stored exactly once.
 | Crate | Role |
 |-------|------|
 | `crates/hsa-sys` | bindgen FFI to the ROCm HSA runtime (core + AMD ext + loader + api-trace table) |
-| `crates/hsa-intercept` | `cdylib` `HSA_TOOLS_LIB` shim: patches the API table, records dispatches |
+| `crates/hsa-intercept` | in-process capture C API and HSA `OnLoad` shim |
 | `crates/capture-core` | allocation registry, read/write-set determination, capture policy (GPU-free, unit-tested) |
 | `crates/cas-store` | content-addressed blob store: page-level dedup + zstd/lz4 |
 | `crates/capsule-format` | versioned on-disk capsule format (manifest + records + CAS) |
@@ -48,7 +48,7 @@ same bytes (e.g. weights re-read every iteration) are stored exactly once.
 
 ## Building
 
-Requires a Rust toolchain and ROCm (headers under `$ROCM_PATH`, default
+Requires Rust 1.85 or newer and ROCm (headers under `$ROCM_PATH`, default
 `/opt/rocm`). `libclang` is needed for bindgen.
 
 ```bash
@@ -61,23 +61,39 @@ The interception shim is produced at
 
 ## Usage
 
-### Record
+### Capture
 
-```bash
-detr record --out ./capsule --cap 2 -- python my_workload.py
+Link the HIP application against `libdetr_hsa_intercept.so`, include
+`include/detr_capture.h`, and start capture before the first HIP or HSA call:
+
+```cpp
+detr_capture_options options = {};
+options.struct_size = sizeof(options);
+options.output_dir = "./capsule";
+options.codec = "zstd:3";
+options.device = 0;
+options.invocation_cap = 2; // 0 means unlimited
+options.read_set = DETR_READ_SET_KERNARG_POINTERS;
+options.detect_nonfinite = false;
+
+if (detr_capture_start(&options) != DETR_STATUS_OK) {
+    fprintf(stderr, "capture start failed: %s\n", detr_last_error());
+    return 1;
+}
+
+// Make HIP calls and run the workload normally.
+
+if (detr_capture_finish() != DETR_STATUS_OK) {
+    fprintf(stderr, "capture finish failed: %s\n", detr_last_error());
+    return 1;
+}
 ```
 
-This launches the workload with the shim installed via `HSA_TOOLS_LIB` and the
-capture configured through environment variables (set automatically by `record`):
-
-| Env | Meaning | Default |
-|-----|---------|---------|
-| `DETR_OUT` | capsule output directory (enables recording) | - |
-| `DETR_CODEC` | `zstd[:level]` \| `lz4` \| `raw` | `zstd:3` |
-| `DETR_CAP` | per-signature invocation cap (`0` = unlimited) | `2` |
-| `DETR_READSET` | `kernarg` (pointer-scan) \| `all` (all live allocations) | `kernarg` |
-| `DETR_NANCHECK` | `1` to flag dispatches with non-finite f32 outputs | off |
-| `DETR_SHIM` | explicit path to the shim `.so` | auto-detected |
+`detr_capture_start` configures device visibility and arms the already-loaded
+library for HSA's `OnLoad` callback. Calling it after HIP/HSA initialization is
+an error. `detr_capture_finish` writes the capsule and disables recording; the
+application may continue using HIP afterward. Only one capture session can be
+active at a time.
 
 ### Inspect
 
@@ -91,12 +107,35 @@ per-kernel summary including read/write-set sizes and any failure annotations.
 ### Replay & verify (requires `hsa-exec` build on a ROCm host)
 
 ```bash
-detr verify ./capsule
+detr verify --device 0 ./capsule
 ```
 
 Reconstructs each dispatch, runs it, and diffs the result against the captured
 golden output. Without the `hsa-exec` feature, `verify` performs a capsule
 integrity check instead.
+
+Use `--symbol <substring>` to replay only a selected user kernel, which is
+useful when a HIP process also captured runtime-internal initialization/copy
+kernels:
+
+```bash
+detr verify --device 0 --symbol vec_add ./capsule
+```
+
+### MI450 smoke test
+
+On an MI450 host exposed as `gfx1250`, the smoke driver builds the HIP example
+with the capture library, runs it once to validate its result and record a
+capsule in-process, then replays the captured `vec_add` kernel:
+
+```bash
+ROCM_PATH=/opt/rocm scripts/mi450-smoke.sh
+```
+
+The script deliberately isolates the selected ROCm HIP headers so distro
+headers under `/usr/include/hip` cannot shadow them. Set `DETR_DEVICE` to select
+a physical GPU ordinal and `DETR_SMOKE_DIR` to change the temporary output
+directory.
 
 ### Profile
 
@@ -121,9 +160,12 @@ viable.
 - Implemented and unit-tested on host: capture engine (read/write-set, policy,
   flight-recorder NaN detection), content-addressed dedup + compression, capsule
   format, and the reconstruct→dispatch→verify pipeline (via a mock executor).
-- The HSA interception shim and the real HSA replay executor compile and link
-  against `libhsa-runtime64`; on-GPU validation is the next step (see DESIGN.md
-  "Known gaps").
+- The minimal HIP vector-add path has been validated end-to-end on an MI450
+  engineering system exposed as `gfx1250`: native execution, HSA capture,
+  capsule inspection, isolated replay, and bit-exact verification.
+- Runtime-internal HIP kernels may depend on state not represented by the v1
+  kernarg-pointer capture model. Use `verify --symbol` to select the user kernel
+  until those runtime records are classified or filtered automatically.
 
 ## License
 

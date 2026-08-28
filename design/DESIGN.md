@@ -36,12 +36,20 @@ else, so **HSA is the universal chokepoint**: every dispatch, regardless of
 framework, becomes an **AQL kernel-dispatch packet** on a queue. Intercepting
 there catches "any workload" by construction.
 
-We use the supported `HSA_TOOLS_LIB` mechanism: the runtime calls our exported
-`OnLoad(HsaApiTable*)`, and we overwrite the function-pointer slots we care about
-(this is the same mechanism roctracer/rocprofiler are built on). For dispatch
-observation we turn each created queue into an **intercept queue**
+The application links the capture library and calls `detr_capture_start` before
+its first HIP/HSA API. Start validates and owns the capture options, configures
+device visibility, and points the supported `HSA_TOOLS_LIB` mechanism at the
+already-loaded library. When HIP initializes HSA, the runtime calls our exported
+`OnLoad(HsaApiTable*)` in that same process and we overwrite the function-pointer
+slots we care about. For dispatch observation we turn each created queue into an
+**intercept queue**
 (`hsa_amd_queue_intercept_create` + `_register`), which hands us every AQL packet
 before it executes, with a `writer` callback to forward it onward.
+
+`detr_capture_finish` finalizes the capsule and removes the active recorder
+without shutting HSA down, so the application can continue. A duplicate start,
+a finish without an active session, and a start after HSA initialization are
+reported as distinct API errors.
 
 ## 3. Replay model: per-kernel isolated
 
@@ -142,7 +150,7 @@ remain.
   the nondeterminism lives in scheduling. But the capsule still helps: replay the
   one kernel in a tight loop to surface a rare race on demand.
 
-The flight-recorder option (`DETR_NANCHECK`) scans outputs for non-finite f32 and
+The `detect_nonfinite` capture option scans outputs for non-finite f32 and
 annotates the offending dispatch, so a NaN can be traced to the exact kernel and
 its exact inputs.
 
@@ -173,19 +181,12 @@ A capsule stores the final compiled code object (ISA for the recording target).
 
 ## 10. Known gaps / next steps
 
-1. **On-GPU validation.** The shim and the HSA replay executor compile and link
-   against `libhsa-runtime64`, but end-to-end capture+replay must be validated on
-   a ROCm GPU.
-2. **Precise kernel symbol names.** Capture currently labels dispatches by
-   `kernel_object` address. Replay resolves the kernel by symbol name, falling
-   back to "the single kernel in the module". Capturing the real symbol (by
-   iterating executable symbols at load) is a robustness improvement.
-3. **Precise code-object association.** Dispatches are heuristically associated
-   with the most-recently loaded code object; a `kernel_object → code object` map
-   built at executable-load time would be exact.
-4. **GPU-side hashing** (section 6) to avoid re-copying duplicates over PCIe.
-5. **Interior/relocated pointers & exact VA reproduction** during replay
+1. **Runtime-internal kernels.** HIP initialization/copy kernels can depend on
+   hidden runtime state outside the v1 kernarg-pointer capture model. User
+   kernels can be selected for replay with `detr verify --symbol`.
+2. **GPU-side hashing** (section 6) to avoid re-copying duplicates over PCIe.
+3. **Interior/relocated pointers & exact VA reproduction** during replay
    (currently we remap kernarg pointers via an interval map, including interior
    offsets, but exotic pointer encodings are out of scope for v1).
-6. **True ring-buffer flight-recorder** that only persists on failure (today we
+4. **True ring-buffer flight-recorder** that only persists on failure (today we
    persist eagerly; failure annotation is implemented).

@@ -1,10 +1,10 @@
 //! Global shim state: the active recorder plus a little bookkeeping.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use capsule_format::{
-    AgentInfo, CaptureConfig, CaptureMode, CapsuleWriter, Manifest, ReadSetStrategy, RuntimeInfo,
+    AgentInfo, CapsuleWriter, CaptureConfig, CaptureMode, Manifest, ReadSetStrategy, RuntimeInfo,
 };
 use capture_core::{CapturePolicy, Recorder};
 use cas_store::Codec;
@@ -22,84 +22,101 @@ pub struct ShimState {
     pub reader_to_blob: HashMap<u64, BlobId>,
     /// executable handle -> code-object blob it was loaded from.
     pub exec_to_blob: HashMap<u64, BlobId>,
-    /// kernel_object handle -> (symbol name, owning code-object blob), built at
-    /// executable-freeze time. The precise map used to resolve dispatches.
-    pub kernel_map: HashMap<u64, (String, Option<BlobId>)>,
+    /// kernel_object handle -> exact metadata, built at executable-freeze time.
+    pub kernel_map: HashMap<u64, KernelMetadata>,
+}
+
+#[derive(Debug, Clone)]
+pub struct KernelMetadata {
+    pub symbol_name: String,
+    pub code_object: Option<BlobId>,
+    pub kernarg_size: u32,
 }
 
 pub static STATE: OnceCell<Mutex<ShimState>> = OnceCell::new();
 
+#[derive(Debug, Clone)]
+pub struct CaptureOptions {
+    pub output_dir: PathBuf,
+    pub codec: Codec,
+    pub device: u32,
+    pub invocation_cap: Option<u32>,
+    pub read_set_strategy: ReadSetStrategy,
+    pub detect_nonfinite: bool,
+}
+
 impl ShimState {
-    /// Build the recorder and install the global state. Idempotent: a second
-    /// call is ignored.
-    pub fn initialize(
-        out_dir: &str,
-        dev: HsaDeviceMemory,
-        agent_handle: u64,
-    ) -> Result<(), String> {
-        let codec = parse_codec(std::env::var("DETR_CODEC").ok().as_deref());
-        let cap = parse_cap(std::env::var("DETR_CAP").ok().as_deref());
-        let strategy = match std::env::var("DETR_READSET").ok().as_deref() {
-            Some("all") => ReadSetStrategy::AllLive,
-            _ => ReadSetStrategy::KernargPointerScan,
-        };
-
-        let detect_nonfinite = matches!(
-            std::env::var("DETR_NANCHECK").ok().as_deref(),
-            Some("1") | Some("true")
-        );
-
-        let policy = CapturePolicy {
-            mode: CaptureMode::PerKernelIsolated,
-            read_set_strategy: strategy,
-            invocation_cap: cap,
-            page_size: cas_store::DEFAULT_PAGE_SIZE,
-            detect_nonfinite,
-        };
-
-        let manifest = Manifest::new(
-            AgentInfo {
-                name: "rocm-gpu".into(),
-                isa: String::new(),
-                agent_handle,
-            },
-            RuntimeInfo {
-                hsa_version: String::new(),
-                rocm_path: std::env::var("ROCM_PATH").unwrap_or_else(|_| "/opt/rocm".into()),
-            },
-            CaptureConfig {
-                mode: policy.mode,
-                read_set_strategy: policy.read_set_strategy,
-                page_size: policy.page_size,
-                codec: codec_name(codec),
-                invocation_cap: policy.invocation_cap,
-            },
-        );
-
-        let writer = CapsuleWriter::create(Path::new(out_dir), manifest, codec)
-            .map_err(|e| format!("create capsule: {e}"))?;
-        let recorder = Recorder::new(writer, dev, policy);
-
-        let _ = STATE.set(Mutex::new(ShimState {
-            recorder: Some(recorder),
+    fn empty() -> Self {
+        Self {
+            recorder: None,
             last_code_object: None,
             reader_to_blob: HashMap::new(),
             exec_to_blob: HashMap::new(),
             kernel_map: HashMap::new(),
-        }));
+        }
+    }
+
+    pub fn global() -> &'static Mutex<Self> {
+        STATE.get_or_init(|| Mutex::new(Self::empty()))
+    }
+
+    /// Build and install the recorder after HSA has called `OnLoad`.
+    pub fn initialize(
+        options: &CaptureOptions,
+        dev: HsaDeviceMemory,
+        agent: AgentInfo,
+        runtime: RuntimeInfo,
+    ) -> Result<(), String> {
+        let policy = CapturePolicy {
+            mode: CaptureMode::PerKernelIsolated,
+            read_set_strategy: options.read_set_strategy,
+            invocation_cap: options.invocation_cap,
+            page_size: cas_store::DEFAULT_PAGE_SIZE,
+            detect_nonfinite: options.detect_nonfinite,
+        };
+
+        let manifest = Manifest::new(
+            agent,
+            runtime,
+            CaptureConfig {
+                mode: policy.mode,
+                read_set_strategy: policy.read_set_strategy,
+                page_size: policy.page_size,
+                codec: codec_name(options.codec),
+                invocation_cap: policy.invocation_cap,
+            },
+        );
+
+        let writer = CapsuleWriter::create(Path::new(&options.output_dir), manifest, options.codec)
+            .map_err(|e| format!("create capsule: {e}"))?;
+        let recorder = Recorder::new(writer, dev, policy);
+
+        let mut state = Self::global().lock();
+        if state.recorder.is_some() {
+            return Err("capture recorder is already initialized".into());
+        }
+        state.recorder = Some(recorder);
+        state.last_code_object = None;
+        state.reader_to_blob.clear();
+        state.exec_to_blob.clear();
+        state.kernel_map.clear();
         Ok(())
     }
 }
 
-fn parse_codec(s: Option<&str>) -> Codec {
+pub fn parse_codec(s: &str) -> Option<Codec> {
     match s {
-        Some("raw") => Codec::Raw,
-        Some("lz4") => Codec::Lz4,
-        Some(z) if z.starts_with("zstd") => {
-            let level = z.split(':').nth(1).and_then(|l| l.parse().ok()).unwrap_or(3);
-            Codec::Zstd(level)
+        "raw" => Some(Codec::Raw),
+        "lz4" => Some(Codec::Lz4),
+        z if z == "zstd" || z.starts_with("zstd:") => {
+            let level = z
+                .split(':')
+                .nth(1)
+                .and_then(|l| l.parse().ok())
+                .unwrap_or(3);
+            (-7..=22).contains(&level).then_some(Codec::Zstd(level))
         }
-        _ => Codec::Zstd(3),
+        _ => None,
     }
 }
 
@@ -108,16 +125,5 @@ fn codec_name(c: Codec) -> String {
         Codec::Raw => "raw".into(),
         Codec::Lz4 => "lz4".into(),
         Codec::Zstd(l) => format!("zstd:{l}"),
-    }
-}
-
-fn parse_cap(s: Option<&str>) -> Option<u32> {
-    match s {
-        Some(v) => match v.parse::<u32>() {
-            Ok(0) => None,
-            Ok(n) => Some(n),
-            Err(_) => Some(2),
-        },
-        None => Some(2),
     }
 }

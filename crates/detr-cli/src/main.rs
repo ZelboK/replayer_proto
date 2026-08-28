@@ -21,8 +21,6 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Run a workload under the HSA interception shim to record a capsule.
-    Record(RecordArgs),
     /// Print a capsule's manifest and per-kernel summary.
     Inspect(InspectArgs),
     /// Replay every dispatch in a capsule and verify against golden output.
@@ -36,25 +34,6 @@ enum Cmd {
 }
 
 #[derive(Parser)]
-struct RecordArgs {
-    /// Output capsule directory.
-    #[arg(short, long)]
-    out: PathBuf,
-    /// Per-signature invocation cap (0 = unlimited).
-    #[arg(long, default_value_t = 2)]
-    cap: u32,
-    /// Read-set strategy: kernarg | all
-    #[arg(long, default_value = "kernarg")]
-    readset: String,
-    /// Compression: zstd[:level] | lz4 | raw
-    #[arg(long, default_value = "zstd:3")]
-    codec: String,
-    /// The command (and args) to run, e.g. `-- python train.py`.
-    #[arg(last = true, required = true)]
-    command: Vec<String>,
-}
-
-#[derive(Parser)]
 struct InspectArgs {
     capsule: PathBuf,
     /// Show per-kernel records.
@@ -64,6 +43,12 @@ struct InspectArgs {
 
 #[derive(Parser)]
 struct VerifyArgs {
+    /// Physical HIP/ROCr device ordinal to use for replay.
+    #[arg(long, default_value_t = 0)]
+    device: u32,
+    /// Replay only records whose symbol contains this text.
+    #[arg(long)]
+    symbol: Option<String>,
     capsule: PathBuf,
 }
 
@@ -82,7 +67,6 @@ fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let cli = Cli::parse();
     match cli.cmd {
-        Cmd::Record(a) => record(a),
         Cmd::Inspect(a) => inspect(a),
         Cmd::Verify(a) | Cmd::Replay(a) => verify(a),
         Cmd::Profile(a) => profile(a),
@@ -99,77 +83,21 @@ fn profile(a: ProfileArgs) -> Result<()> {
     for arg in a.rocprof_args.split_whitespace() {
         cmd.arg(arg);
     }
-    cmd.arg("--")
-        .arg(&exe)
-        .arg("verify")
-        .arg(&a.capsule);
-    println!("det_replay: launching {} over replay of {}", a.rocprof, a.capsule.display());
-    let status = cmd
-        .status()
-        .with_context(|| format!("failed to launch {}; is ROCm's profiler installed?", a.rocprof))?;
+    cmd.arg("--").arg(&exe).arg("verify").arg(&a.capsule);
+    println!(
+        "det_replay: launching {} over replay of {}",
+        a.rocprof,
+        a.capsule.display()
+    );
+    let status = cmd.status().with_context(|| {
+        format!(
+            "failed to launch {}; is ROCm's profiler installed?",
+            a.rocprof
+        )
+    })?;
     if !status.success() {
         bail!("{} exited with {status}", a.rocprof);
     }
-    Ok(())
-}
-
-/// Locate the built interception shim (`libdetr_hsa_intercept.so`).
-fn find_shim() -> Result<PathBuf> {
-    // Allow override.
-    if let Ok(p) = std::env::var("DETR_SHIM") {
-        let p = PathBuf::from(p);
-        if p.exists() {
-            return Ok(p);
-        }
-    }
-    // Search alongside the executable and in common target dirs.
-    let lib = "libdetr_hsa_intercept.so";
-    let mut candidates = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join(lib));
-            candidates.push(dir.join("deps").join(lib));
-        }
-    }
-    for profile in ["debug", "release"] {
-        candidates.push(PathBuf::from("target").join(profile).join(lib));
-    }
-    for c in &candidates {
-        if c.exists() {
-            return Ok(c.canonicalize().unwrap_or_else(|_| c.clone()));
-        }
-    }
-    bail!(
-        "could not find {lib}; build it with `cargo build -p hsa-intercept` and/or set DETR_SHIM"
-    )
-}
-
-fn record(a: RecordArgs) -> Result<()> {
-    let shim = find_shim()?;
-    let (program, args) = a
-        .command
-        .split_first()
-        .context("empty command")?;
-
-    println!("det_replay: recording to {}", a.out.display());
-    println!("det_replay: shim = {}", shim.display());
-
-    let status = Command::new(program)
-        .args(args)
-        .env("HSA_TOOLS_LIB", &shim)
-        // Some ROCm versions consult this list var instead.
-        .env("ROCR_TOOLS_LIB", &shim)
-        .env("DETR_OUT", &a.out)
-        .env("DETR_CAP", a.cap.to_string())
-        .env("DETR_READSET", &a.readset)
-        .env("DETR_CODEC", &a.codec)
-        .status()
-        .with_context(|| format!("failed to launch {program}"))?;
-
-    if !status.success() {
-        eprintln!("det_replay: workload exited with {status}");
-    }
-    println!("det_replay: capsule at {}", a.out.display());
     Ok(())
 }
 
@@ -227,7 +155,14 @@ fn inspect(a: InspectArgs) -> Result<()> {
 fn verify(a: VerifyArgs) -> Result<()> {
     #[cfg(feature = "hsa-exec")]
     {
-        verify_hsa(&a.capsule)
+        // HSA is not initialized until HsaExecutor::new(), so setting visibility
+        // here deterministically makes the requested physical GPU the first
+        // (and only) HSA GPU agent seen by replay.
+        let device = a.device.to_string();
+        std::env::set_var("DETR_DEVICE", &device);
+        std::env::set_var("HIP_VISIBLE_DEVICES", &device);
+        std::env::set_var("ROCR_VISIBLE_DEVICES", &device);
+        verify_hsa(&a.capsule, a.symbol.as_deref())
     }
     #[cfg(not(feature = "hsa-exec"))]
     {
@@ -259,13 +194,39 @@ fn verify(a: VerifyArgs) -> Result<()> {
 }
 
 #[cfg(feature = "hsa-exec")]
-fn verify_hsa(capsule: &std::path::Path) -> Result<()> {
+fn verify_hsa(capsule: &std::path::Path, symbol_filter: Option<&str>) -> Result<()> {
     use replay_engine::{hsa::HsaExecutor, ReplayEngine};
     let engine = ReplayEngine::open(capsule)?;
     let mut exec = HsaExecutor::new().context("init HSA executor")?;
+    let recorded_isa = engine.manifest().agent.isa.trim();
+    if recorded_isa.is_empty() {
+        bail!("capsule does not identify its recording ISA");
+    }
+    if recorded_isa != exec.isa() {
+        bail!(
+            "capsule ISA '{}' does not match selected replay device ISA '{}'",
+            recorded_isa,
+            exec.isa()
+        );
+    }
     // Replay record-by-record so a GPU memory fault (which aborts the process)
     // can be attributed to a specific dispatch via the pre-dispatch log line.
-    let records = engine.records().to_vec();
+    let records: Vec<_> = engine
+        .records()
+        .iter()
+        .filter(|rec| {
+            symbol_filter
+                .map(|needle| rec.symbol_name.contains(needle))
+                .unwrap_or(true)
+        })
+        .cloned()
+        .collect();
+    if records.is_empty() {
+        match symbol_filter {
+            Some(filter) => bail!("no captured kernel symbol contains '{filter}'"),
+            None => bail!("capsule contains no dispatch records"),
+        }
+    }
     let total = records.len();
     let mut passed = 0;
     let mut reports = Vec::with_capacity(total);

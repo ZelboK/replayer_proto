@@ -3,7 +3,7 @@ name = "hsa-intercept"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "HSA_TOOLS_LIB OnLoad shim that wraps the HSA API table to record GPU work"
+description = "In-process C capture API and HSA OnLoad interception library"
 
 [lib]
 name = "detr_hsa_intercept"

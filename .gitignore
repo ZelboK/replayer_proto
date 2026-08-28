@@ -3,3 +3,5 @@
 Cargo.lock.orig
 *.capsule
 /synth-capsule
+/examples/vecadd/vecadd
+/examples/vecadd/vecadd.o

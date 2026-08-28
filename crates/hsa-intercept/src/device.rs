@@ -26,8 +26,12 @@ pub struct CopyOps {
         *const hsa_signal_t,
         hsa_signal_t,
     ) -> hsa_status_t,
-    pub signal_create:
-        unsafe extern "C" fn(hsa_signal_value_t, u32, *const hsa_agent_t, *mut hsa_signal_t) -> hsa_status_t,
+    pub signal_create: unsafe extern "C" fn(
+        hsa_signal_value_t,
+        u32,
+        *const hsa_agent_t,
+        *mut hsa_signal_t,
+    ) -> hsa_status_t,
     pub signal_destroy: unsafe extern "C" fn(hsa_signal_t) -> hsa_status_t,
     pub signal_load_relaxed: unsafe extern "C" fn(hsa_signal_t) -> hsa_signal_value_t,
     pub signal_wait_scacquire: unsafe extern "C" fn(
@@ -37,40 +41,26 @@ pub struct CopyOps {
         u64,
         hsa_wait_state_t,
     ) -> hsa_signal_value_t,
-    pub memory_lock:
-        unsafe extern "C" fn(*mut c_void, usize, *mut hsa_agent_t, i32, *mut *mut c_void) -> hsa_status_t,
+    pub memory_lock: unsafe extern "C" fn(
+        *mut c_void,
+        usize,
+        *mut hsa_agent_t,
+        i32,
+        *mut *mut c_void,
+    ) -> hsa_status_t,
     pub memory_unlock: unsafe extern "C" fn(*mut c_void) -> hsa_status_t,
 }
 
 #[derive(Clone, Copy)]
 pub struct HsaDeviceMemory {
-    pub agent: hsa_agent_t,
+    pub gpu_agent: hsa_agent_t,
+    pub cpu_agent: hsa_agent_t,
     pub ops: CopyOps,
 }
 
 // Raw fn pointers + the agent handle (a u64) are safe to share across threads.
 unsafe impl Send for HsaDeviceMemory {}
 unsafe impl Sync for HsaDeviceMemory {}
-
-impl HsaDeviceMemory {
-    /// Block until the dispatch that owns `signal` has completed (its value has
-    /// dropped below the value observed now). Does not modify the signal.
-    pub fn wait_completion(&self, signal: hsa_signal_t) {
-        if signal.handle == 0 {
-            return;
-        }
-        unsafe {
-            let current = (self.ops.signal_load_relaxed)(signal);
-            (self.ops.signal_wait_scacquire)(
-                signal,
-                hsa_signal_condition_t_HSA_SIGNAL_CONDITION_LT,
-                current,
-                u64::MAX,
-                hsa_wait_state_t_HSA_WAIT_STATE_BLOCKED,
-            );
-        }
-    }
-}
 
 impl DeviceMemory for HsaDeviceMemory {
     fn read(&self, va: u64, out: &mut [u8]) -> Result<(), CaptureError> {
@@ -79,7 +69,7 @@ impl DeviceMemory for HsaDeviceMemory {
         }
         unsafe {
             let host = out.as_mut_ptr() as *mut c_void;
-            let mut agent = self.agent;
+            let mut agent = self.gpu_agent;
             let mut locked: *mut c_void = ptr::null_mut();
             let st = (self.ops.memory_lock)(host, out.len(), &mut agent as *mut _, 1, &mut locked);
             if st != hsa_status_t_HSA_STATUS_SUCCESS {
@@ -95,9 +85,9 @@ impl DeviceMemory for HsaDeviceMemory {
 
             let st = (self.ops.async_copy)(
                 locked,
-                self.agent,
+                self.cpu_agent,
                 va as *const c_void,
-                self.agent,
+                self.gpu_agent,
                 out.len(),
                 0,
                 ptr::null(),

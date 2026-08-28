@@ -3,7 +3,7 @@ name = "detr-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "det_replay command-line tool (record / replay / repro / verify / inspect)"
+description = "det_replay command-line consumers (replay / verify / inspect / profile)"
 
 [[bin]]
 name = "detr"
