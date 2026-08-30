@@ -25,6 +25,10 @@ pub struct ShimState {
     pub exec_to_blob: HashMap<u64, BlobId>,
     /// kernel_object handle -> exact metadata, built at executable-freeze time.
     pub kernel_map: HashMap<u64, KernelMetadata>,
+    /// Environment-driven capture uses a process-wide cap so "1" means the
+    /// first matching invocation, even if later matches have different grids.
+    pub total_invocation_cap: Option<u32>,
+    pub captured_total: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -45,6 +49,7 @@ pub struct CaptureOptions {
     pub read_set_strategy: ReadSetStrategy,
     pub detect_nonfinite: bool,
     pub kernel_filter: Option<String>,
+    pub total_invocation_cap: Option<u32>,
 }
 
 impl ShimState {
@@ -56,6 +61,8 @@ impl ShimState {
             reader_to_blob: HashMap::new(),
             exec_to_blob: HashMap::new(),
             kernel_map: HashMap::new(),
+            total_invocation_cap: None,
+            captured_total: 0,
         }
     }
 
@@ -105,6 +112,8 @@ impl ShimState {
         state.reader_to_blob.clear();
         state.exec_to_blob.clear();
         state.kernel_map.clear();
+        state.total_invocation_cap = options.total_invocation_cap;
+        state.captured_total = 0;
         Ok(())
     }
 }

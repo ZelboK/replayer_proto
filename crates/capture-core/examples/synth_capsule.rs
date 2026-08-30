@@ -95,6 +95,7 @@ fn main() {
             private_segment_size: 0,
             kernarg_size: kernarg.len() as u32,
         },
+        dispatch_packet: None,
         kernarg,
         kernarg_va: 0,
     };

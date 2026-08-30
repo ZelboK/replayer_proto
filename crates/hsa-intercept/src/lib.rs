@@ -20,7 +20,9 @@ use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_void};
 use std::path::PathBuf;
 
-use capsule_format::{AgentInfo, ReadSetStrategy, RuntimeInfo};
+use capsule_format::{
+    AgentInfo, DispatchPacketKind, DispatchPacketTemplate, ReadSetStrategy, RuntimeInfo,
+};
 use capture_core::PoolKind;
 use hsa_sys::*;
 use once_cell::sync::Lazy;
@@ -169,7 +171,57 @@ unsafe fn validate_options(raw: *const DetrCaptureOptions) -> Result<CaptureOpti
         read_set_strategy,
         detect_nonfinite: std::ptr::addr_of!((*raw).detect_nonfinite).read_unaligned(),
         kernel_filter,
+        total_invocation_cap: None,
     })
+}
+
+/// Parse the opt-in environment interface used by arbitrary preloaded
+/// workloads. Merely loading the DSO remains a pass-through unless
+/// `DETR_CAPTURE_DIR` is present.
+fn automatic_capture_options() -> Result<Option<CaptureOptions>, String> {
+    let Some(output) = std::env::var_os("DETR_CAPTURE_DIR") else {
+        return Ok(None);
+    };
+    if output.is_empty() {
+        return Err("DETR_CAPTURE_DIR must not be empty".into());
+    }
+    let cap = std::env::var("DETR_CAPTURE_INVOCATIONS")
+        .ok()
+        .map(|v| {
+            v.parse::<u32>()
+                .map_err(|_| format!("invalid DETR_CAPTURE_INVOCATIONS '{v}'"))
+                .and_then(|n| (n > 0).then_some(n).ok_or_else(|| {
+                    "DETR_CAPTURE_INVOCATIONS must be greater than zero".to_string()
+                }))
+        })
+        .transpose()?
+        .or(Some(1));
+    let codec_name = std::env::var("DETR_CAPTURE_CODEC").unwrap_or_else(|_| "zstd:3".into());
+    let codec = state::parse_codec(&codec_name)
+        .ok_or_else(|| format!("unsupported DETR_CAPTURE_CODEC '{codec_name}'"))?;
+    let read_set_strategy = match std::env::var("DETR_CAPTURE_READ_SET")
+        .unwrap_or_else(|_| "all-live".into())
+        .as_str()
+    {
+        "all-live" | "all_live" => ReadSetStrategy::AllLive,
+        "kernarg" | "kernarg-pointers" => ReadSetStrategy::KernargPointerScan,
+        value => return Err(format!("unsupported DETR_CAPTURE_READ_SET '{value}'")),
+    };
+    Ok(Some(CaptureOptions {
+        output_dir: PathBuf::from(output),
+        codec,
+        device: std::env::var("DETR_DEVICE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0),
+        invocation_cap: cap,
+        read_set_strategy,
+        detect_nonfinite: false,
+        kernel_filter: std::env::var("DETR_KERNEL_FILTER")
+            .ok()
+            .filter(|v| !v.is_empty()),
+        total_invocation_cap: cap,
+    }))
 }
 
 fn this_library_path() -> Result<PathBuf, String> {
@@ -401,12 +453,27 @@ pub unsafe extern "C" fn OnLoad(
 ) -> bool {
     let _ = env_logger::try_init();
 
-    // The public API must arm capture before HSA initializes. Merely loading or
-    // linking the library leaves the runtime untouched.
+    // The C API may arm capture before HSA initialization. For arbitrary
+    // preloaded workloads, DETR_CAPTURE_DIR provides an opt-in automatic arm.
     let options = {
-        let lifecycle = LIFECYCLE.lock();
+        let mut lifecycle = LIFECYCLE.lock();
         match &*lifecycle {
             Lifecycle::Armed(options) => options.clone(),
+            Lifecycle::Idle => match automatic_capture_options() {
+                Ok(Some(options)) => {
+                    *lifecycle = Lifecycle::Armed(options.clone());
+                    options
+                }
+                Ok(None) => {
+                    log::debug!("det_replay: capture not armed; pass-through");
+                    return true;
+                }
+                Err(e) => {
+                    *lifecycle = Lifecycle::Failed;
+                    log::error!("det_replay: invalid automatic capture configuration: {e}");
+                    return true;
+                }
+            },
             _ => {
                 log::debug!("det_replay: capture not armed; pass-through");
                 return true;
@@ -1132,6 +1199,50 @@ unsafe fn forward_dispatch_and_wait(
     }
 }
 
+/// Drain earlier work on this queue and, for an extended dispatch, wait for
+/// its external dependency before the input snapshot is taken.
+unsafe fn forward_predispatch_barrier_and_wait(
+    writer: hsa_amd_queue_intercept_packet_writer,
+    dependency: Option<hsa_signal_t>,
+    dev: &device::HsaDeviceMemory,
+) -> Result<(), String> {
+    let mut signal = hsa_signal_t { handle: 0 };
+    let st = (dev.ops.signal_create)(1, 0, std::ptr::null(), &mut signal);
+    if st != hsa_status_t_HSA_STATUS_SUCCESS {
+        return Err(format!("signal_create(pre-dispatch barrier) failed: {st}"));
+    }
+    let header: u16 = ((hsa_packet_type_t_HSA_PACKET_TYPE_BARRIER_AND as u16)
+        << (hsa_packet_header_t_HSA_PACKET_HEADER_TYPE as u16))
+        | (1u16 << (hsa_packet_header_t_HSA_PACKET_HEADER_BARRIER as u16))
+        | ((hsa_fence_scope_t_HSA_FENCE_SCOPE_SYSTEM as u16)
+            << (hsa_packet_header_t_HSA_PACKET_HEADER_SCACQUIRE_FENCE_SCOPE as u16))
+        | ((hsa_fence_scope_t_HSA_FENCE_SCOPE_SYSTEM as u16)
+            << (hsa_packet_header_t_HSA_PACKET_HEADER_SCRELEASE_FENCE_SCOPE as u16));
+    let mut barrier = hsa_barrier_and_packet_s::default();
+    barrier.header = header;
+    if let Some(dep) = dependency.filter(|s| s.handle != 0) {
+        barrier.dep_signal[0] = dep;
+    }
+    barrier.completion_signal = signal;
+    forward(
+        writer,
+        &barrier as *const hsa_barrier_and_packet_s as *const c_void,
+        1,
+    );
+    (dev.ops.signal_wait_scacquire)(
+        signal,
+        hsa_signal_condition_t_HSA_SIGNAL_CONDITION_LT,
+        1,
+        u64::MAX,
+        hsa_wait_state_t_HSA_WAIT_STATE_BLOCKED,
+    );
+    let final_value = (dev.ops.signal_load_relaxed)(signal);
+    let _ = (dev.ops.signal_destroy)(signal);
+    (final_value < 1).then_some(()).ok_or_else(|| {
+        format!("pre-dispatch barrier did not complete (value={final_value})")
+    })
+}
+
 /// Invoked by the runtime for each batch of packets submitted to an intercept
 /// queue. We capture kernel-dispatch packets and forward everything onward.
 unsafe extern "C" fn intercept_handler(
@@ -1161,7 +1272,7 @@ unsafe extern "C" fn intercept_handler(
             let dp = &*(pkt as *const hsa_kernel_dispatch_packet_s);
             let mut g = state.lock();
             let info = build_dispatch_info(&g, dp);
-            handle_dispatch(&mut g, info, writer, pkt);
+            handle_dispatch(&mut g, info, writer, pkt, None);
             continue;
         } else if ptype == hsa_packet_type_t_HSA_PACKET_TYPE_VENDOR_SPECIFIC as u32
             && amd_format == hsa_amd_packet_type_t_HSA_AMD_PACKET_TYPE_EXT_KERNEL_DISPATCH as u8
@@ -1169,7 +1280,7 @@ unsafe extern "C" fn intercept_handler(
             let dp = &*(pkt as *const hsa_amd_ext_kernel_dispatch_packet_s);
             let mut g = state.lock();
             let info = build_extended_dispatch_info(&g, dp);
-            handle_dispatch(&mut g, info, writer, pkt);
+            handle_dispatch(&mut g, info, writer, pkt, Some(dp.dep_signal));
             continue;
         } else {
             forward(writer, pkt, 1);
@@ -1182,19 +1293,38 @@ unsafe fn handle_dispatch(
     info: Option<capture_core::DispatchInfo>,
     writer: hsa_amd_queue_intercept_packet_writer,
     pkt: *const c_void,
+    dependency: Option<hsa_signal_t>,
 ) {
     if !kernel_matches_filter(g.kernel_filter.as_deref(), info.as_ref()) {
         forward(writer, pkt, 1);
         return;
     }
+    if g.total_invocation_cap
+        .is_some_and(|cap| g.captured_total >= cap)
+    {
+        forward(writer, pkt, 1);
+        return;
+    }
     match info {
-        Some(info) => match g.recorder.as_mut().unwrap().begin(&info) {
+        Some(info) => {
+            let pre_barrier = {
+                let rec = g.recorder.as_ref().unwrap();
+                forward_predispatch_barrier_and_wait(writer, dependency, rec.device())
+            };
+            if let Err(e) = pre_barrier {
+                log::error!("det_replay: {e}; dispatch was forwarded without capture");
+                forward(writer, pkt, 1);
+                return;
+            }
+            match g.recorder.as_mut().unwrap().begin(&info) {
             Ok(Some(pending)) => {
                 let rec = g.recorder.as_mut().unwrap();
                 match forward_dispatch_and_wait(writer, pkt, rec.device()) {
                     Ok(()) => {
                         if let Err(e) = rec.complete(pending, None) {
                             log::error!("det_replay: completing capture failed: {e}");
+                        } else {
+                            g.captured_total += 1;
                         }
                     }
                     Err(e) => {
@@ -1207,6 +1337,7 @@ unsafe fn handle_dispatch(
                 log::error!("det_replay: beginning capture failed: {e}");
                 forward(writer, pkt, 1);
             }
+        }
         },
         None => forward(writer, pkt, 1),
     }
@@ -1227,7 +1358,7 @@ fn build_dispatch_info(
     g: &ShimState,
     dp: &hsa_kernel_dispatch_packet_s,
 ) -> Option<capture_core::DispatchInfo> {
-    build_dispatch_info_fields(
+    let mut info = build_dispatch_info_fields(
         g,
         dp.kernel_object,
         dp.kernarg_address as u64,
@@ -1239,7 +1370,13 @@ fn build_dispatch_info(
         ],
         dp.group_segment_size,
         dp.private_segment_size,
-    )
+    )?;
+    info.dispatch_packet = Some(dispatch_packet_template(
+        DispatchPacketKind::Standard,
+        dp as *const _ as *const u8,
+        false,
+    ));
+    Some(info)
 }
 
 fn build_extended_dispatch_info(
@@ -1257,7 +1394,7 @@ fn build_extended_dispatch_info(
             .saturating_mul(dp.cluster_size_z as u32)
             .saturating_mul(dp.workgroup_size_z as u32),
     ];
-    build_dispatch_info_fields(
+    let mut info = build_dispatch_info_fields(
         g,
         dp.kernel_object,
         dp.kernarg_address as u64,
@@ -1269,7 +1406,24 @@ fn build_extended_dispatch_info(
         ],
         dp.group_segment_size,
         dp.private_segment_size,
-    )
+    )?;
+    info.dispatch_packet = Some(dispatch_packet_template(
+        DispatchPacketKind::AmdExtended,
+        dp as *const _ as *const u8,
+        dp.dep_signal.handle != 0,
+    ));
+    Some(info)
+}
+
+fn dispatch_packet_template(
+    kind: DispatchPacketKind,
+    packet: *const u8,
+    dependency_present: bool,
+) -> DispatchPacketTemplate {
+    let mut bytes = vec![0u8; PACKET_SIZE];
+    unsafe { std::ptr::copy_nonoverlapping(packet, bytes.as_mut_ptr(), PACKET_SIZE) };
+    DispatchPacketTemplate::new(kind, bytes, dependency_present)
+        .expect("HSA AQL packets are exactly 64 bytes")
 }
 
 fn build_dispatch_info_fields(
@@ -1323,6 +1477,7 @@ fn build_dispatch_info_fields(
             private_segment_size,
             kernarg_size: kernarg_len as u32,
         },
+        dispatch_packet: None,
         kernarg,
         kernarg_va,
     })
@@ -1331,6 +1486,9 @@ fn build_dispatch_info_fields(
 #[cfg(test)]
 mod api_tests {
     use super::*;
+    use std::sync::Mutex as StdMutex;
+
+    static ENV_LOCK: StdMutex<()> = StdMutex::new(());
 
     fn raw_options<'a>(
         output: &'a CString,
@@ -1386,12 +1544,29 @@ mod api_tests {
     }
 
     #[test]
+    fn automatic_capture_defaults_to_one_all_live_match() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        std::env::set_var("DETR_CAPTURE_DIR", "/tmp/detr-auto-test");
+        std::env::set_var("DETR_KERNEL_FILTER", "vec_add");
+        std::env::remove_var("DETR_CAPTURE_INVOCATIONS");
+        std::env::remove_var("DETR_CAPTURE_READ_SET");
+        let parsed = automatic_capture_options().unwrap().unwrap();
+        assert_eq!(parsed.invocation_cap, Some(1));
+        assert_eq!(parsed.total_invocation_cap, Some(1));
+        assert_eq!(parsed.read_set_strategy, ReadSetStrategy::AllLive);
+        assert_eq!(parsed.kernel_filter.as_deref(), Some("vec_add"));
+        std::env::remove_var("DETR_CAPTURE_DIR");
+        std::env::remove_var("DETR_KERNEL_FILTER");
+    }
+
+    #[test]
     fn kernel_filter_matches_resolved_symbols() {
         let info = capture_core::DispatchInfo {
             symbol_name: "_Z7vec_addPKfS0_Pfi.kd".into(),
             kernel_object: 1,
             code_object: None,
             geometry: capsule_format::Geometry::default(),
+            dispatch_packet: None,
             kernarg: Vec::new(),
             kernarg_va: 0,
         };

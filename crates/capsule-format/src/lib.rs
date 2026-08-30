@@ -23,7 +23,8 @@ use serde::{Deserialize, Serialize};
 pub use cas_store::BlobId;
 
 /// Bump on any breaking change to `records.bin` / manifest semantics.
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
+pub const MIN_READABLE_FORMAT_VERSION: u32 = 1;
 
 pub const MANIFEST_FILE: &str = "manifest.json";
 pub const RECORDS_FILE: &str = "records.bin";
@@ -102,6 +103,51 @@ pub struct Geometry {
     pub kernarg_size: u32,
 }
 
+/// A lossless copy of the 64-byte AQL dispatch packet submitted by the
+/// application. Replay replaces only the process-local fields (kernel object,
+/// kernarg address, dependency/completion signals); every scheduling and
+/// geometry bit remains identical to capture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DispatchPacketKind {
+    Standard,
+    AmdExtended,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispatchPacketTemplate {
+    pub kind: DispatchPacketKind,
+    /// Exactly one AQL packet. A Vec is used so serde/bincode v1 toolchains do
+    /// not depend on fixed-array support above 32 elements.
+    pub bytes: Vec<u8>,
+    /// Whether the original extended packet carried a dependency signal.
+    /// Replay intentionally substitutes an already-satisfied dependency after
+    /// restoring the captured input state.
+    pub dependency_present: bool,
+}
+
+impl DispatchPacketTemplate {
+    pub const SIZE: usize = 64;
+
+    pub fn new(
+        kind: DispatchPacketKind,
+        bytes: Vec<u8>,
+        dependency_present: bool,
+    ) -> Result<Self, FormatError> {
+        if bytes.len() != Self::SIZE {
+            return Err(FormatError::Invalid(format!(
+                "dispatch packet template is {} bytes, expected {}",
+                bytes.len(),
+                Self::SIZE
+            )));
+        }
+        Ok(Self {
+            kind,
+            bytes,
+            dependency_present,
+        })
+    }
+}
+
 /// Identifies a buffer's role in a dispatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BufferRole {
@@ -144,6 +190,8 @@ pub struct KernelRecord {
     /// Device address of the kernel object (for cross-referencing).
     pub kernel_object: u64,
     pub geometry: Geometry,
+    /// Original packet bytes. Absent only in capsules upgraded from v1.
+    pub dispatch_packet: Option<DispatchPacketTemplate>,
     /// The kernarg segment bytes.
     pub kernarg: BlobId,
     pub read_set: Vec<BufferSnapshot>,
@@ -152,6 +200,41 @@ pub struct KernelRecord {
     pub signature: KernelSignature,
     /// Optional failure annotation set by the flight-recorder.
     pub failure: Option<String>,
+}
+
+/// Exact v1 bincode layout. Serde defaults cannot make a sequence-based
+/// bincode struct grow compatibly, so v1 records are decoded explicitly and
+/// upgraded in memory.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct KernelRecordV1 {
+    index: u64,
+    symbol_name: String,
+    code_object: Option<BlobId>,
+    kernel_object: u64,
+    geometry: Geometry,
+    kernarg: BlobId,
+    read_set: Vec<BufferSnapshot>,
+    write_set: Vec<BufferSnapshot>,
+    signature: KernelSignature,
+    failure: Option<String>,
+}
+
+impl From<KernelRecordV1> for KernelRecord {
+    fn from(v1: KernelRecordV1) -> Self {
+        Self {
+            index: v1.index,
+            symbol_name: v1.symbol_name,
+            code_object: v1.code_object,
+            kernel_object: v1.kernel_object,
+            geometry: v1.geometry,
+            dispatch_packet: None,
+            kernarg: v1.kernarg,
+            read_set: v1.read_set,
+            write_set: v1.write_set,
+            signature: v1.signature,
+            failure: v1.failure,
+        }
+    }
 }
 
 /// Aggregate capture statistics for the manifest.
@@ -279,13 +362,21 @@ impl CapsuleReader {
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, FormatError> {
         let dir = dir.as_ref().to_path_buf();
         let manifest: Manifest = serde_json::from_slice(&fs::read(dir.join(MANIFEST_FILE))?)?;
-        if manifest.format_version != FORMAT_VERSION {
+        if !(MIN_READABLE_FORMAT_VERSION..=FORMAT_VERSION).contains(&manifest.format_version) {
             return Err(FormatError::Version {
                 found: manifest.format_version,
                 supported: FORMAT_VERSION,
             });
         }
-        let records: Vec<KernelRecord> = bincode::deserialize(&fs::read(dir.join(RECORDS_FILE))?)?;
+        let record_bytes = fs::read(dir.join(RECORDS_FILE))?;
+        let records: Vec<KernelRecord> = if manifest.format_version == 1 {
+            bincode::deserialize::<Vec<KernelRecordV1>>(&record_bytes)?
+                .into_iter()
+                .map(Into::into)
+                .collect()
+        } else {
+            bincode::deserialize(&record_bytes)?
+        };
         // Codec on read is irrelevant (it is stored per object); use Raw default.
         let store = CasStore::open(dir.join(CAS_SUBDIR), Codec::Raw)?;
         Ok(CapsuleReader {
@@ -389,5 +480,137 @@ fn parse_codec_name(name: &str) -> Result<Codec, FormatError> {
             Ok(Codec::Zstd(level))
         }
         _ => Err(FormatError::Invalid(format!("unsupported codec '{name}'"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tempdir(tag: &str) -> PathBuf {
+        let unique = format!(
+            "capsule-{tag}-{}-{}",
+            std::process::id(),
+            now_unix()
+        );
+        let path = std::env::temp_dir().join(unique);
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn config() -> CaptureConfig {
+        CaptureConfig {
+            mode: CaptureMode::PerKernelIsolated,
+            read_set_strategy: ReadSetStrategy::AllLive,
+            page_size: 4096,
+            codec: "raw".into(),
+            invocation_cap: Some(1),
+            kernel_filter: Some("kernel".into()),
+        }
+    }
+
+    fn signature() -> KernelSignature {
+        KernelSignature {
+            symbol_name: "kernel".into(),
+            kernarg_size: 8,
+            grid_size: [64, 8, 2],
+            workgroup_size: [32, 2, 1],
+        }
+    }
+
+    #[test]
+    fn v2_round_trips_standard_and_extended_packet_templates() {
+        let dir = tempdir("v2-packets");
+        let manifest = Manifest::new(AgentInfo::default(), RuntimeInfo::default(), config());
+        let mut writer = CapsuleWriter::create(&dir, manifest, Codec::Raw).unwrap();
+        let kernarg = writer.store().put(&[0u8; 8]).unwrap().id;
+        for (index, kind) in [
+            DispatchPacketKind::Standard,
+            DispatchPacketKind::AmdExtended,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut bytes = (0..DispatchPacketTemplate::SIZE)
+                .map(|n| (n as u8).wrapping_add(index as u8))
+                .collect::<Vec<_>>();
+            // Exercise non-default setup/fence/perf/cluster/dependency bytes.
+            bytes[0] = 0x5a;
+            bytes[2] = 0xc3;
+            bytes[19] = 7;
+            writer.push_record(KernelRecord {
+                index: index as u64,
+                symbol_name: "kernel".into(),
+                code_object: None,
+                kernel_object: 0x1234,
+                geometry: Geometry {
+                    grid_size: [64, 8, 2],
+                    workgroup_size: [32, 2, 1],
+                    group_segment_size: 4096,
+                    private_segment_size: 128,
+                    kernarg_size: 8,
+                },
+                dispatch_packet: Some(
+                    DispatchPacketTemplate::new(
+                        kind,
+                        bytes.clone(),
+                        kind == DispatchPacketKind::AmdExtended,
+                    )
+                    .unwrap(),
+                ),
+                kernarg,
+                read_set: vec![],
+                write_set: vec![],
+                signature: signature(),
+                failure: None,
+            });
+        }
+        writer.finish().unwrap();
+        let reader = CapsuleReader::open(&dir).unwrap();
+        assert_eq!(reader.manifest().format_version, 2);
+        assert_eq!(reader.records().len(), 2);
+        assert_eq!(
+            reader.records()[1].dispatch_packet.as_ref().unwrap().kind,
+            DispatchPacketKind::AmdExtended
+        );
+        assert!(reader.records()[1]
+            .dispatch_packet
+            .as_ref()
+            .unwrap()
+            .dependency_present);
+        assert_eq!(reader.records()[1].geometry.grid_size, [64, 8, 2]);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn reads_v1_records_without_packet_template() {
+        let dir = tempdir("v1-compat");
+        let store = CasStore::open(dir.join(CAS_SUBDIR), Codec::Raw).unwrap();
+        let kernarg = store.put(&[0u8; 8]).unwrap().id;
+        let mut manifest = Manifest::new(AgentInfo::default(), RuntimeInfo::default(), config());
+        manifest.format_version = 1;
+        fs::write(
+            dir.join(MANIFEST_FILE),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        let records = vec![KernelRecordV1 {
+            index: 0,
+            symbol_name: "kernel".into(),
+            code_object: None,
+            kernel_object: 1,
+            geometry: Geometry::default(),
+            kernarg,
+            read_set: vec![],
+            write_set: vec![],
+            signature: signature(),
+            failure: None,
+        }];
+        fs::write(dir.join(RECORDS_FILE), bincode::serialize(&records).unwrap()).unwrap();
+        let reader = CapsuleReader::open(&dir).unwrap();
+        assert_eq!(reader.records().len(), 1);
+        assert!(reader.records()[0].dispatch_packet.is_none());
+        fs::remove_dir_all(dir).ok();
     }
 }

@@ -99,6 +99,7 @@ impl ReplayExecutor for MockExecutor {
         &mut self,
         _kernel_object: u64,
         _geometry: &Geometry,
+        _packet: Option<&capsule_format::DispatchPacketTemplate>,
         kernarg: &[u8],
     ) -> Result<(), ReplayError> {
         // Kernarg layout (from the test): [input_ptr u64][output_ptr u64].
@@ -170,6 +171,7 @@ fn build_capsule(dir: &std::path::Path) {
             private_segment_size: 0,
             kernarg_size: kernarg.len() as u32,
         },
+        dispatch_packet: None,
         kernarg,
         kernarg_va: 0,
     };
@@ -264,4 +266,16 @@ fn replay_detects_divergence() {
     assert!(!reports[0].ok);
     assert!(reports[0].total_mismatched_bytes() > 0);
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn kernarg_pointer_patching_preserves_interior_offsets() {
+    let mut remap = BTreeMap::new();
+    remap.insert(0x1000, (0x9000, 0x100));
+    let mut kernarg = Vec::new();
+    kernarg.extend_from_slice(&0x1040u64.to_le_bytes());
+    kernarg.extend_from_slice(&0x2000u64.to_le_bytes());
+    let patched = patch_kernarg(&kernarg, &remap);
+    assert_eq!(u64::from_le_bytes(patched[0..8].try_into().unwrap()), 0x9040);
+    assert_eq!(u64::from_le_bytes(patched[8..16].try_into().unwrap()), 0x2000);
 }

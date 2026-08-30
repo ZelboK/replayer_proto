@@ -15,8 +15,8 @@
 use std::collections::HashMap;
 
 use capsule_format::{
-    BufferRole, BufferSnapshot, CaptureMode, CapsuleWriter, Geometry, KernelRecord,
-    KernelSignature, ReadSetStrategy,
+    BufferRole, BufferSnapshot, CaptureMode, CapsuleWriter, DispatchPacketTemplate, Geometry,
+    KernelRecord, KernelSignature, ReadSetStrategy,
 };
 use cas_store::BlobId;
 
@@ -47,6 +47,7 @@ pub struct DispatchInfo {
     pub kernel_object: u64,
     pub code_object: Option<BlobId>,
     pub geometry: Geometry,
+    pub dispatch_packet: Option<DispatchPacketTemplate>,
     /// Host copy of the kernarg segment bytes.
     pub kernarg: Vec<u8>,
     pub kernarg_va: u64,
@@ -230,6 +231,7 @@ impl<D: DeviceMemory> Recorder<D> {
             code_object: info.code_object,
             kernel_object: info.kernel_object,
             geometry: info.geometry.clone(),
+            dispatch_packet: info.dispatch_packet.clone(),
             kernarg: kernarg_id,
             read_set,
             write_set: Vec::new(),

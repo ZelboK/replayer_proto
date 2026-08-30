@@ -15,7 +15,7 @@ use std::ffi::CString;
 use std::os::raw::c_void;
 use std::ptr;
 
-use capsule_format::Geometry;
+use capsule_format::{DispatchPacketKind, DispatchPacketTemplate, Geometry};
 use hsa_sys::*;
 
 use crate::{ReplayError, ReplayExecutor};
@@ -297,6 +297,7 @@ impl ReplayExecutor for HsaExecutor {
         &mut self,
         kernel_object: u64,
         geometry: &Geometry,
+        template: Option<&DispatchPacketTemplate>,
         kernarg: &[u8],
     ) -> Result<(), ReplayError> {
         unsafe {
@@ -323,8 +324,7 @@ impl ReplayExecutor for HsaExecutor {
             let index = hsa_queue_add_write_index_screlease(self.queue, 1);
             let mask = (queue.size - 1) as u64;
             let slot = (index & mask) as usize;
-            let base = queue.base_address as *mut hsa_kernel_dispatch_packet_s;
-            let pkt = base.add(slot);
+            let pkt = (queue.base_address as *mut u8).add(slot * DispatchPacketTemplate::SIZE);
 
             let dims: u16 = if geometry.grid_size[2] > 1 {
                 3
@@ -344,22 +344,68 @@ impl ReplayExecutor for HsaExecutor {
                 | ((hsa_fence_scope_t_HSA_FENCE_SCOPE_SYSTEM as u16)
                     << (hsa_packet_header_t_HSA_PACKET_HEADER_SCRELEASE_FENCE_SCOPE as u16));
 
-            // Fill the packet (header written last via the union).
-            let mut packet = hsa_kernel_dispatch_packet_s::default();
-            packet.workgroup_size_x = geometry.workgroup_size[0];
-            packet.workgroup_size_y = geometry.workgroup_size[1];
-            packet.workgroup_size_z = geometry.workgroup_size[2];
-            packet.grid_size_x = geometry.grid_size[0];
-            packet.grid_size_y = geometry.grid_size[1];
-            packet.grid_size_z = geometry.grid_size[2];
-            packet.group_segment_size = geometry.group_segment_size;
-            packet.private_segment_size = geometry.private_segment_size;
-            packet.kernel_object = kernel_object;
-            packet.kernarg_address = karg_ptr;
-            packet.completion_signal = signal;
-            packet.__bindgen_anon_1.full_header = (header as u32) | ((setup as u32) << 16);
-
-            ptr::write(pkt, packet);
+            match template.map(|t| t.kind) {
+                Some(DispatchPacketKind::Standard) => {
+                    let t = template.unwrap();
+                    if t.bytes.len() != DispatchPacketTemplate::SIZE {
+                        return Err(ReplayError::Executor(format!(
+                            "standard packet template has invalid size {}",
+                            t.bytes.len()
+                        )));
+                    }
+                    let mut packet = hsa_kernel_dispatch_packet_s::default();
+                    ptr::copy_nonoverlapping(
+                        t.bytes.as_ptr(),
+                        &mut packet as *mut _ as *mut u8,
+                        DispatchPacketTemplate::SIZE,
+                    );
+                    packet.kernel_object = kernel_object;
+                    packet.kernarg_address = karg_ptr;
+                    packet.completion_signal = signal;
+                    ptr::write(pkt as *mut hsa_kernel_dispatch_packet_s, packet);
+                }
+                Some(DispatchPacketKind::AmdExtended) => {
+                    let t = template.unwrap();
+                    if t.bytes.len() != DispatchPacketTemplate::SIZE {
+                        return Err(ReplayError::Executor(format!(
+                            "extended packet template has invalid size {}",
+                            t.bytes.len()
+                        )));
+                    }
+                    let mut packet = hsa_amd_ext_kernel_dispatch_packet_s::default();
+                    ptr::copy_nonoverlapping(
+                        t.bytes.as_ptr(),
+                        &mut packet as *mut _ as *mut u8,
+                        DispatchPacketTemplate::SIZE,
+                    );
+                    packet.kernel_object = kernel_object;
+                    packet.kernarg_address = karg_ptr;
+                    // The captured read set is ordered after this dependency;
+                    // restoring it makes replay's dependency already satisfied.
+                    packet.dep_signal = hsa_signal_t { handle: 0 };
+                    packet.completion_signal = signal;
+                    ptr::write(pkt as *mut hsa_amd_ext_kernel_dispatch_packet_s, packet);
+                }
+                None => {
+                    // v1 capsule compatibility: synthesize the conservative
+                    // packet used by the original replay implementation.
+                    let mut packet = hsa_kernel_dispatch_packet_s::default();
+                    packet.workgroup_size_x = geometry.workgroup_size[0];
+                    packet.workgroup_size_y = geometry.workgroup_size[1];
+                    packet.workgroup_size_z = geometry.workgroup_size[2];
+                    packet.grid_size_x = geometry.grid_size[0];
+                    packet.grid_size_y = geometry.grid_size[1];
+                    packet.grid_size_z = geometry.grid_size[2];
+                    packet.group_segment_size = geometry.group_segment_size;
+                    packet.private_segment_size = geometry.private_segment_size;
+                    packet.kernel_object = kernel_object;
+                    packet.kernarg_address = karg_ptr;
+                    packet.completion_signal = signal;
+                    packet.__bindgen_anon_1.full_header =
+                        (header as u32) | ((setup as u32) << 16);
+                    ptr::write(pkt as *mut hsa_kernel_dispatch_packet_s, packet);
+                }
+            }
 
             // Ring the doorbell.
             hsa_signal_store_screlease(queue.doorbell_signal, index as i64);

@@ -104,6 +104,7 @@ fn captures_read_and_write_sets() {
             private_segment_size: 0,
             kernarg_size: kernarg.len() as u32,
         },
+        dispatch_packet: None,
         kernarg,
         kernarg_va: 0x9000,
     };
@@ -166,6 +167,7 @@ fn flight_recorder_flags_nonfinite_output() {
             private_segment_size: 0,
             kernarg_size: kernarg.len() as u32,
         },
+        dispatch_packet: None,
         kernarg,
         kernarg_va: 0,
     };
@@ -215,6 +217,7 @@ fn invocation_cap_limits_capture() {
             private_segment_size: 0,
             kernarg_size: kernarg.len() as u32,
         },
+        dispatch_packet: None,
         kernarg,
         kernarg_va: 0,
     };

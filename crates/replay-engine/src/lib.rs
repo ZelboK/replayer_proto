@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 
-use capsule_format::{CapsuleReader, Geometry, KernelRecord, Manifest};
+use capsule_format::{CapsuleReader, DispatchPacketTemplate, Geometry, KernelRecord, Manifest};
 
 #[cfg(feature = "hsa-exec")]
 pub mod hsa;
@@ -52,6 +52,7 @@ pub trait ReplayExecutor {
         &mut self,
         kernel_object: u64,
         geometry: &Geometry,
+        packet: Option<&DispatchPacketTemplate>,
         kernarg: &[u8],
     ) -> Result<(), ReplayError>;
 }
@@ -140,7 +141,12 @@ impl ReplayEngine {
         let patched = patch_kernarg(&kernarg_bytes, &remap);
 
         // 4) Dispatch.
-        exec.dispatch(kernel_object, &rec.geometry, &patched)?;
+        exec.dispatch(
+            kernel_object,
+            &rec.geometry,
+            rec.dispatch_packet.as_ref(),
+            &patched,
+        )?;
 
         // 5) Verify against golden write-set.
         let mut buffers = Vec::with_capacity(rec.write_set.len());
