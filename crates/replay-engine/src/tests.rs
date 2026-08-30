@@ -64,6 +64,9 @@ impl ReplayExecutor for MockExecutor {
         self.mem.clear();
         Ok(())
     }
+    fn reset_executable(&mut self) -> Result<(), ReplayError> {
+        Ok(())
+    }
     fn alloc(&mut self, _original_va: u64, size: u64) -> Result<u64, ReplayError> {
         let va = self.next_va;
         // Page-align the bump allocator and leave a gap.
@@ -265,6 +268,23 @@ fn replay_detects_divergence() {
     let reports = engine.replay_all(&mut exec).unwrap();
     assert!(!reports[0].ok);
     assert!(reports[0].total_mismatched_bytes() > 0);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn prepared_replay_restores_inputs_between_passes() {
+    let dir = tempdir("prepared");
+    build_capsule(&dir);
+    let engine = ReplayEngine::open(&dir).unwrap();
+    let rec = engine.records()[0].clone();
+    let mut exec = MockExecutor::new(Transform::Xor(0xFF));
+    let prepared = engine.prepare_record(&mut exec, &rec).unwrap();
+
+    let first = engine.replay_prepared(&mut exec, &prepared, None).unwrap();
+    let second = engine.replay_prepared(&mut exec, &prepared, None).unwrap();
+
+    assert!(first.ok && second.ok);
+    assert_eq!(prepared.allocation_map().len(), 2);
     std::fs::remove_dir_all(&dir).ok();
 }
 

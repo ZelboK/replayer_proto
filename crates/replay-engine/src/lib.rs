@@ -32,6 +32,11 @@ pub trait ReplayExecutor {
     /// Reset any per-dispatch state (buffers, executables).
     fn reset(&mut self) -> Result<(), ReplayError>;
 
+    /// Drop only loaded code objects, preserving the queue and replay
+    /// allocations. Multi-pass profiling replaces one kernel variant at a
+    /// time and must not reconstruct captured memory for every pass.
+    fn reset_executable(&mut self) -> Result<(), ReplayError>;
+
     /// Allocate `size` bytes for the buffer originally at `original_va`.
     /// Returns the actual VA (may differ; the engine remaps pointers).
     fn alloc(&mut self, original_va: u64, size: u64) -> Result<u64, ReplayError>;
@@ -83,6 +88,32 @@ impl VerifyReport {
 
 pub struct ReplayEngine {
     reader: CapsuleReader,
+}
+
+/// A captured dispatch prepared once for repeated, bit-exact replay.
+/// Allocation addresses and the patched kernarg remain stable across passes;
+/// captured input bytes are restored before every dispatch.
+pub struct PreparedReplay {
+    pub index: u64,
+    pub symbol: String,
+    pub kernel_object_hint: u64,
+    pub geometry: Geometry,
+    pub dispatch_packet: Option<DispatchPacketTemplate>,
+    pub kernarg: Vec<u8>,
+    pub code_object: Option<Vec<u8>>,
+    kernel_object: u64,
+    remap: BTreeMap<u64, (u64, u64)>,
+    inputs: Vec<(u64, Vec<u8>)>,
+    write_only: Vec<(u64, u64)>,
+    golden: Vec<(u64, u64, Vec<u8>)>,
+}
+
+impl PreparedReplay {
+    /// Original allocation base to stable replay allocation `(base, size)`.
+    /// Profiling integrations use this map when binding tool-owned buffers.
+    pub fn allocation_map(&self) -> &BTreeMap<u64, (u64, u64)> {
+        &self.remap
+    }
 }
 
 impl ReplayEngine {
@@ -169,6 +200,124 @@ impl ReplayEngine {
         Ok(VerifyReport {
             index: rec.index,
             symbol: rec.symbol_name.clone(),
+            buffers,
+            ok: all_ok,
+        })
+    }
+
+    /// Allocate a captured dispatch and patch its kernarg once. The returned
+    /// state is reusable with any number of instrumented code-object variants.
+    pub fn prepare_record<E: ReplayExecutor>(
+        &self,
+        exec: &mut E,
+        rec: &KernelRecord,
+    ) -> Result<PreparedReplay, ReplayError> {
+        exec.reset()?;
+
+        let mut remap: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
+        let mut inputs = Vec::with_capacity(rec.read_set.len());
+        for snap in &rec.read_set {
+            let new_base = exec.alloc(snap.va, snap.size)?;
+            let bytes = self.reader.read_snapshot(snap)?;
+            exec.write(new_base, &bytes)?;
+            remap.insert(snap.va, (new_base, snap.size));
+            inputs.push((new_base, bytes));
+        }
+
+        let mut write_only = Vec::new();
+        for snap in &rec.write_set {
+            if !remap.contains_key(&snap.va) {
+                let new_base = exec.alloc(snap.va, snap.size)?;
+                remap.insert(snap.va, (new_base, snap.size));
+                write_only.push((new_base, snap.size));
+            }
+        }
+
+        let code_object = match &rec.code_object {
+            Some(id) => Some(self.reader.store().get(id)?),
+            None => None,
+        };
+        let kernarg_bytes = self.reader.store().get(&rec.kernarg)?;
+        let kernarg = patch_kernarg(&kernarg_bytes, &remap);
+
+        let mut golden = Vec::with_capacity(rec.write_set.len());
+        for snap in &rec.write_set {
+            let (new_base, _) = remap[&snap.va];
+            golden.push((snap.va, new_base, self.reader.read_snapshot(snap)?));
+        }
+
+        let kernel_object = exec.load_kernel(
+            code_object.as_deref(),
+            &rec.symbol_name,
+            rec.kernel_object,
+        )?;
+
+        Ok(PreparedReplay {
+            index: rec.index,
+            symbol: rec.symbol_name.clone(),
+            kernel_object_hint: rec.kernel_object,
+            geometry: rec.geometry.clone(),
+            dispatch_packet: rec.dispatch_packet.clone(),
+            kernarg,
+            code_object,
+            kernel_object,
+            remap,
+            inputs,
+            write_only,
+            golden,
+        })
+    }
+
+    /// Restore the captured state, replace only the executable, dispatch one
+    /// variant, and verify it bit-for-bit against the captured golden output.
+    pub fn replay_prepared<E: ReplayExecutor>(
+        &self,
+        exec: &mut E,
+        prepared: &PreparedReplay,
+        code_object_override: Option<&[u8]>,
+    ) -> Result<VerifyReport, ReplayError> {
+        for (va, bytes) in &prepared.inputs {
+            exec.write(*va, bytes)?;
+        }
+        for (va, size) in &prepared.write_only {
+            exec.write(*va, &vec![0u8; *size as usize])?;
+        }
+
+        let kernel_object = if let Some(code) = code_object_override {
+            exec.reset_executable()?;
+            exec.load_kernel(
+                Some(code),
+                &prepared.symbol,
+                prepared.kernel_object_hint,
+            )?
+        } else {
+            prepared.kernel_object
+        };
+        exec.dispatch(
+            kernel_object,
+            &prepared.geometry,
+            prepared.dispatch_packet.as_ref(),
+            &prepared.kernarg,
+        )?;
+
+        let mut buffers = Vec::with_capacity(prepared.golden.len());
+        let mut all_ok = true;
+        for (original_va, replay_va, golden) in &prepared.golden {
+            let got = exec.read(*replay_va, golden.len() as u64)?;
+            let mismatched = count_mismatch(&got, golden);
+            let ok = mismatched == 0;
+            all_ok &= ok;
+            buffers.push(BufferDiff {
+                va: *original_va,
+                size: golden.len() as u64,
+                mismatched_bytes: mismatched,
+                ok,
+            });
+        }
+
+        Ok(VerifyReport {
+            index: prepared.index,
+            symbol: prepared.symbol.clone(),
             buffers,
             ok: all_ok,
         })

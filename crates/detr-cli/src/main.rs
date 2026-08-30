@@ -2,7 +2,10 @@
 
 use std::path::PathBuf;
 use std::process::Command;
-use std::{collections::BTreeSet, fs};
+use std::{
+    collections::{BTreeSet, VecDeque},
+    fs,
+};
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -52,6 +55,18 @@ struct VerifyArgs {
     /// Replay only records whose symbol contains this text.
     #[arg(long)]
     symbol: Option<String>,
+    /// Replay each selected dispatch this many times in one persistent HSA
+    /// session. Inputs are restored and every repetition is verified.
+    #[arg(long, default_value_t = 1)]
+    repeat: u32,
+    /// AegisBit replay slices as BEGIN:COUNT pairs. One slice is selected
+    /// before each repetition; requires libaegisbit to be preloaded.
+    #[arg(long, value_delimiter = ',')]
+    aegis_site_ranges: Vec<String>,
+    /// Profile every modeled site in one persistent session. Failed batches
+    /// are split recursively down to a single site.
+    #[arg(long)]
+    aegis_batch_sites: Option<u32>,
     capsule: PathBuf,
 }
 
@@ -244,7 +259,13 @@ fn verify(a: VerifyArgs) -> Result<()> {
         std::env::set_var("DETR_DEVICE", &device);
         std::env::set_var("HIP_VISIBLE_DEVICES", &device);
         std::env::set_var("ROCR_VISIBLE_DEVICES", &device);
-        verify_hsa(&a.capsule, a.symbol.as_deref())
+        verify_hsa(
+            &a.capsule,
+            a.symbol.as_deref(),
+            a.repeat,
+            &a.aegis_site_ranges,
+            a.aegis_batch_sites,
+        )
     }
     #[cfg(not(feature = "hsa-exec"))]
     {
@@ -276,7 +297,13 @@ fn verify(a: VerifyArgs) -> Result<()> {
 }
 
 #[cfg(feature = "hsa-exec")]
-fn verify_hsa(capsule: &std::path::Path, symbol_filter: Option<&str>) -> Result<()> {
+fn verify_hsa(
+    capsule: &std::path::Path,
+    symbol_filter: Option<&str>,
+    repeat: u32,
+    aegis_site_ranges: &[String],
+    aegis_batch_sites: Option<u32>,
+) -> Result<()> {
     use replay_engine::{hsa::HsaExecutor, ReplayEngine};
     let engine = ReplayEngine::open(capsule)?;
     let mut exec = HsaExecutor::new().context("init HSA executor")?;
@@ -309,7 +336,172 @@ fn verify_hsa(capsule: &std::path::Path, symbol_filter: Option<&str>) -> Result<
             None => bail!("capsule contains no dispatch records"),
         }
     }
-    let total = records.len();
+    if repeat == 0 {
+        bail!("--repeat must be greater than zero");
+    }
+    let ranges = parse_site_ranges(aegis_site_ranges)?;
+    if aegis_batch_sites.is_some() && (!ranges.is_empty() || repeat != 1) {
+        bail!("--aegis-batch-sites cannot be combined with --repeat or --aegis-site-ranges");
+    }
+    if let Some(batch_sites) = aegis_batch_sites {
+        if batch_sites == 0 {
+            bail!("--aegis-batch-sites must be greater than zero");
+        }
+        let rec = &records[0];
+        log::info!(
+            "preparing adaptive replay #{} {} (read-set={}, write-set={})",
+            rec.index,
+            rec.symbol_name,
+            rec.read_set.len(),
+            rec.write_set.len()
+        );
+        let prepared = engine.prepare_record(&mut exec, rec)?;
+        let mut pending = VecDeque::from([(0_u32, batch_sites)]);
+        let mut discovered = None;
+        let mut covered = Vec::<bool>::new();
+        let mut successful_ranges = Vec::new();
+        let mut largest_successful_batch = 0_u32;
+        let mut attempts = 0_u32;
+        let mut splits = 0_u32;
+
+        loop {
+            if pending.is_empty() {
+                let Some(total_sites) = discovered else {
+                    bail!("AegisBit did not report the modeled site count");
+                };
+                if let Some(begin) = covered.iter().position(|value| !*value) {
+                    let begin = begin as u32;
+                    let learned = largest_successful_batch.max(1).min(batch_sites);
+                    pending.push_back((begin, learned.min(total_sites - begin)));
+                } else {
+                    break;
+                }
+            }
+
+            let (begin, mut count) = pending.pop_front().unwrap();
+            if let Some(total_sites) = discovered {
+                if begin >= total_sites {
+                    continue;
+                }
+                count = count.min(total_sites - begin);
+            }
+            set_aegis_site_range(begin, count)?;
+            attempts += 1;
+            let replay = engine.replay_prepared(&mut exec, &prepared, None)?;
+            if !replay.ok {
+                bail!(
+                    "verification failed for adaptive profiling range {begin}:{count} ({} mismatched bytes)",
+                    replay.total_mismatched_bytes()
+                );
+            }
+            let pass = get_aegis_pass_result()?;
+            let complete = pass.status == 3
+                && pass.selected_sites > 0
+                && pass.selected_sites == pass.instrumented_sites;
+            if !complete {
+                if count <= 1 {
+                    bail!(
+                        "profiling failure: modeled site {} cannot be instrumented (status={}, discovered={}, selected={}, instrumented={})",
+                        begin,
+                        pass.status,
+                        pass.discovered_sites,
+                        pass.selected_sites,
+                        pass.instrumented_sites
+                    );
+                }
+                splits += 1;
+                let left = count / 2;
+                pending.push_front((begin + left, count - left));
+                pending.push_front((begin, left));
+                eprintln!("det_replay: split failed AegisBit range {begin}:{count}");
+                continue;
+            }
+
+            match discovered {
+                Some(total) if total != pass.discovered_sites => bail!(
+                    "modeled site count changed between passes: {total} -> {}",
+                    pass.discovered_sites
+                ),
+                None => {
+                    discovered = Some(pass.discovered_sites);
+                    covered.resize(pass.discovered_sites as usize, false);
+                }
+                _ => {}
+            }
+            let end = begin
+                .checked_add(pass.selected_sites)
+                .context("site range overflow")?;
+            if end > pass.discovered_sites {
+                bail!("AegisBit returned an invalid selected site range {begin}..{end}");
+            }
+            for index in begin..end {
+                if std::mem::replace(&mut covered[index as usize], true) {
+                    bail!("duplicate modeled site index {index} between profiling passes");
+                }
+            }
+            successful_ranges.push((begin, pass.selected_sites));
+            largest_successful_batch = largest_successful_batch.max(pass.selected_sites);
+            println!(
+                "  [PASS] #{:<5} {:<28} sites={}..{} mismatched=0",
+                replay.index, replay.symbol, begin, end
+            );
+        }
+
+        let total_sites = discovered.unwrap_or(0);
+        if total_sites == 0 || covered.iter().any(|value| !*value) {
+            bail!("profiling failure: incomplete modeled-site coverage");
+        }
+        let mut verified_passes = successful_ranges.len();
+        for rec in records.iter().skip(1) {
+            log::info!(
+                "preparing captured invocation #{} {}",
+                rec.index,
+                rec.symbol_name
+            );
+            let prepared = engine.prepare_record(&mut exec, rec)?;
+            for &(begin, count) in &successful_ranges {
+                set_aegis_site_range(begin, count)?;
+                attempts += 1;
+                let replay = engine.replay_prepared(&mut exec, &prepared, None)?;
+                if !replay.ok {
+                    bail!(
+                        "verification failed for invocation #{} range {begin}:{count} ({} mismatched bytes)",
+                        rec.index,
+                        replay.total_mismatched_bytes()
+                    );
+                }
+                let pass = get_aegis_pass_result()?;
+                if pass.status != 3
+                    || pass.selected_sites != count
+                    || pass.instrumented_sites != count
+                    || pass.discovered_sites != total_sites
+                {
+                    bail!(
+                        "profiling failure for invocation #{} range {begin}:{count}: status={}, discovered={}, selected={}, instrumented={}",
+                        rec.index,
+                        pass.status,
+                        pass.discovered_sites,
+                        pass.selected_sites,
+                        pass.instrumented_sites
+                    );
+                }
+                verified_passes += 1;
+            }
+        }
+        println!(
+            "det_replay: adaptive profile complete: {} sites, {} verified passes, {} attempts, {} splits",
+            total_sites, verified_passes, attempts, splits
+        );
+        return Ok(());
+    }
+    if !ranges.is_empty() && ranges.len() != repeat as usize {
+        bail!(
+            "--aegis-site-ranges supplied {} slices but --repeat is {}",
+            ranges.len(),
+            repeat
+        );
+    }
+    let total = records.len() * repeat as usize;
     let mut passed = 0;
     let mut reports = Vec::with_capacity(total);
     for rec in &records {
@@ -320,23 +512,131 @@ fn verify_hsa(capsule: &std::path::Path, symbol_filter: Option<&str>) -> Result<
             rec.read_set.len(),
             rec.write_set.len()
         );
-        let r = engine.replay_record(&mut exec, rec)?;
-        let tag = if r.ok { "PASS" } else { "FAIL" };
-        println!(
-            "  [{}] #{:<5} {:<28} mismatched={}",
-            tag,
-            r.index,
-            r.symbol,
-            r.total_mismatched_bytes()
-        );
-        passed += r.ok as usize;
-        reports.push(r);
+        let prepared = engine.prepare_record(&mut exec, rec)?;
+        for repetition in 0..repeat {
+            if let Some(&(begin, count)) = ranges.get(repetition as usize) {
+                set_aegis_site_range(begin, count)?;
+            }
+            let r = engine.replay_prepared(&mut exec, &prepared, None)?;
+            if !ranges.is_empty() {
+                let pass = get_aegis_pass_result()?;
+                if pass.status != 3 {
+                    bail!(
+                        "AegisBit profiling pass {}:{} failed (status={}, discovered={}, selected={}, instrumented={}); golden verification alone does not make an original-kernel fallback valid",
+                        pass.range_begin,
+                        pass.range_count,
+                        pass.status,
+                        pass.discovered_sites,
+                        pass.selected_sites,
+                        pass.instrumented_sites
+                    );
+                }
+            }
+            let tag = if r.ok { "PASS" } else { "FAIL" };
+            println!(
+                "  [{}] #{:<5} {:<28} repetition={}/{} mismatched={}",
+                tag,
+                r.index,
+                r.symbol,
+                repetition + 1,
+                repeat,
+                r.total_mismatched_bytes()
+            );
+            passed += r.ok as usize;
+            reports.push(r);
+        }
     }
     println!("det_replay: {}/{} dispatches verified", passed, total);
     if passed != total {
         bail!("verification failed for {} dispatches", total - passed);
     }
     Ok(())
+}
+
+#[cfg(feature = "hsa-exec")]
+fn parse_site_ranges(values: &[String]) -> Result<Vec<(u32, u32)>> {
+    values
+        .iter()
+        .map(|value| {
+            let (begin, count) = value
+                .split_once(':')
+                .with_context(|| format!("invalid site range '{value}', expected BEGIN:COUNT"))?;
+            let begin = begin
+                .parse::<u32>()
+                .with_context(|| format!("invalid site-range begin in '{value}'"))?;
+            let count = count
+                .parse::<u32>()
+                .with_context(|| format!("invalid site-range count in '{value}'"))?;
+            if count == 0 {
+                bail!("site-range count must be greater than zero in '{value}'");
+            }
+            Ok((begin, count))
+        })
+        .collect()
+}
+
+#[cfg(feature = "hsa-exec")]
+fn set_aegis_site_range(begin: u32, count: u32) -> Result<()> {
+    use std::ffi::{c_char, c_int, c_void};
+
+    type Setter = unsafe extern "C" fn(u32, u32) -> c_int;
+    unsafe extern "C" {
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+
+    let symbol = b"aegisbit_replay_set_site_range\0";
+    let address = unsafe { dlsym(std::ptr::null_mut(), symbol.as_ptr().cast()) };
+    if address.is_null() {
+        bail!("--aegis-site-ranges requires a replay-capable libaegisbit in LD_PRELOAD");
+    }
+    let setter: Setter = unsafe { std::mem::transmute(address) };
+    let status = unsafe { setter(begin, count) };
+    if status != 0 {
+        bail!("AegisBit rejected site range {begin}:{count}; a prior pass may still be active");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "hsa-exec")]
+#[repr(C)]
+#[derive(Default)]
+struct AegisReplayPassResult {
+    abi_version: u32,
+    status: u32,
+    generation: u64,
+    range_begin: u32,
+    range_count: u32,
+    discovered_sites: u32,
+    selected_sites: u32,
+    instrumented_sites: u32,
+}
+
+#[cfg(feature = "hsa-exec")]
+fn get_aegis_pass_result() -> Result<AegisReplayPassResult> {
+    use std::ffi::{c_char, c_int, c_void};
+
+    type Getter = unsafe extern "C" fn(*mut AegisReplayPassResult, u32) -> c_int;
+    unsafe extern "C" {
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+
+    let symbol = b"aegisbit_replay_get_pass_result\0";
+    let address = unsafe { dlsym(std::ptr::null_mut(), symbol.as_ptr().cast()) };
+    if address.is_null() {
+        bail!("loaded libaegisbit does not expose replay pass status");
+    }
+    let getter: Getter = unsafe { std::mem::transmute(address) };
+    let mut result = AegisReplayPassResult::default();
+    let status = unsafe {
+        getter(
+            &mut result,
+            std::mem::size_of::<AegisReplayPassResult>() as u32,
+        )
+    };
+    if status != 0 || result.abi_version != 1 {
+        bail!("could not read compatible AegisBit replay pass status");
+    }
+    Ok(result)
 }
 
 fn human(bytes: u64) -> String {

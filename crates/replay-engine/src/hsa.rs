@@ -136,12 +136,19 @@ impl HsaExecutor {
 
 impl ReplayExecutor for HsaExecutor {
     fn reset(&mut self) -> Result<(), ReplayError> {
+        self.reset_executable()?;
+        unsafe {
+            for p in self.allocations.drain(..) {
+                hsa_amd_memory_pool_free(p);
+            }
+        }
+        Ok(())
+    }
+
+    fn reset_executable(&mut self) -> Result<(), ReplayError> {
         unsafe {
             for e in self.executables.drain(..) {
                 hsa_executable_destroy(e);
-            }
-            for p in self.allocations.drain(..) {
-                hsa_amd_memory_pool_free(p);
             }
         }
         Ok(())
