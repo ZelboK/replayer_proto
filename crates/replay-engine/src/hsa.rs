@@ -14,6 +14,7 @@
 use std::ffi::CString;
 use std::os::raw::c_void;
 use std::ptr;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use capsule_format::{DispatchPacketKind, DispatchPacketTemplate, Geometry};
 use hsa_sys::*;
@@ -351,7 +352,7 @@ impl ReplayExecutor for HsaExecutor {
                 | ((hsa_fence_scope_t_HSA_FENCE_SCOPE_SYSTEM as u16)
                     << (hsa_packet_header_t_HSA_PACKET_HEADER_SCRELEASE_FENCE_SCOPE as u16));
 
-            match template.map(|t| t.kind) {
+            let published_header = match template.map(|t| t.kind) {
                 Some(DispatchPacketKind::Standard) => {
                     let t = template.unwrap();
                     if t.bytes.len() != DispatchPacketTemplate::SIZE {
@@ -366,10 +367,13 @@ impl ReplayExecutor for HsaExecutor {
                         &mut packet as *mut _ as *mut u8,
                         DispatchPacketTemplate::SIZE,
                     );
+                    let full_header = u32::from_le_bytes(t.bytes[0..4].try_into().unwrap());
                     packet.kernel_object = kernel_object;
                     packet.kernarg_address = karg_ptr;
                     packet.completion_signal = signal;
+                    packet.__bindgen_anon_1.full_header = 0;
                     ptr::write(pkt as *mut hsa_kernel_dispatch_packet_s, packet);
+                    full_header
                 }
                 Some(DispatchPacketKind::AmdExtended) => {
                     let t = template.unwrap();
@@ -385,13 +389,16 @@ impl ReplayExecutor for HsaExecutor {
                         &mut packet as *mut _ as *mut u8,
                         DispatchPacketTemplate::SIZE,
                     );
+                    let full_header = u32::from_le_bytes(t.bytes[0..4].try_into().unwrap());
                     packet.kernel_object = kernel_object;
                     packet.kernarg_address = karg_ptr;
                     // The captured read set is ordered after this dependency;
                     // restoring it makes replay's dependency already satisfied.
                     packet.dep_signal = hsa_signal_t { handle: 0 };
                     packet.completion_signal = signal;
+                    packet.header = 0;
                     ptr::write(pkt as *mut hsa_amd_ext_kernel_dispatch_packet_s, packet);
+                    full_header
                 }
                 None => {
                     // v1 capsule compatibility: synthesize the conservative
@@ -408,11 +415,17 @@ impl ReplayExecutor for HsaExecutor {
                     packet.kernel_object = kernel_object;
                     packet.kernarg_address = karg_ptr;
                     packet.completion_signal = signal;
-                    packet.__bindgen_anon_1.full_header =
-                        (header as u32) | ((setup as u32) << 16);
+                    packet.__bindgen_anon_1.full_header = 0;
                     ptr::write(pkt as *mut hsa_kernel_dispatch_packet_s, packet);
+                    (header as u32) | ((setup as u32) << 16)
                 }
-            }
+            };
+
+            // AQL packets become visible when their header is published. Write
+            // the body with an invalid header, then publish the first dword with
+            // release ordering so the command processor cannot observe a
+            // half-written packet.
+            (&*(pkt as *const AtomicU32)).store(published_header, Ordering::Release);
 
             // Ring the doorbell.
             hsa_signal_store_screlease(queue.doorbell_signal, index as i64);
